@@ -78,3 +78,15 @@ app.include_router(api_router.router, prefix="/api")
 app.include_router(auth_routes.router)
 app.include_router(jobs.router)
 app.include_router(cic.router)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8000")),
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+    )

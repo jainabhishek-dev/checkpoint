@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 import os
+from urllib.parse import quote_plus
 from dotenv import load_dotenv
 from authlib.integrations.starlette_client import OAuth
 
@@ -26,23 +29,29 @@ oauth.register(
 )
 
 
+def _primary_frontend_url() -> str:
+    raw = os.getenv("FRONTEND_URL", "")
+    first = raw.split(",")[0].strip().rstrip("/") if raw else ""
+    return first
+
+
 async def login(request: Request) -> RedirectResponse:
     redirect_uri = str(request.url_for("auth_callback"))
-    # Render terminates TLS at its proxy — the app sees http:// internally.
-    # Force https:// so the redirect_uri matches Google's registered URI.
+    # Railway terminates TLS at its proxy — force https:// in production so
+    # redirect_uri always matches Google's registered Authorized Redirect URI.
     if os.getenv("ENV") == "production" and redirect_uri.startswith("http://"):
         redirect_uri = "https://" + redirect_uri[7:]
     return await oauth.google.authorize_redirect(request, redirect_uri)
 
 
 async def auth_callback(request: Request) -> RedirectResponse:
+    frontend_url = _primary_frontend_url()
     try:
         token = await oauth.google.authorize_access_token(request)
     except Exception as exc:
-        error_str = str(exc)
-        # Surface the error clearly so it can be diagnosed.
+        error_msg = quote_plus(f"Authentication failed: {str(exc)[:120]}")
         request.session.clear()
-        return RedirectResponse(url=f"/?error=Authentication+failed:+{error_str[:120]}")
+        return RedirectResponse(url=f"{frontend_url}/login?error={error_msg}")
 
     user_info = token.get("userinfo") or {}
     request.session["token"] = dict(token)
@@ -51,16 +60,12 @@ async def auth_callback(request: Request) -> RedirectResponse:
         "name": user_info.get("name", ""),
         "picture": user_info.get("picture", ""),
     }
-    # If the React SPA frontend is deployed, redirect there after login.
-    # Falls back to the Jinja2 dashboard for local / Render-only setups.
-    frontend_url = os.getenv("FRONTEND_URL", "")
-    redirect_to = f"{frontend_url}/" if frontend_url else "/"
-    return RedirectResponse(url=redirect_to)
+    return RedirectResponse(url=f"{frontend_url}/" if frontend_url else "/")
 
 
 def logout(request: Request) -> RedirectResponse:
     request.session.clear()
-    frontend_url = os.getenv("FRONTEND_URL", "")
+    frontend_url = _primary_frontend_url()
     return RedirectResponse(url=f"{frontend_url}/login" if frontend_url else "/login")
 
 

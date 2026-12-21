@@ -1,18 +1,14 @@
 """Small pure helpers shared across routers and services."""
 
+from __future__ import annotations
+
 import json
 import re
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-from fastapi import Request
-from fastapi.templating import Jinja2Templates
-
 import db
 import state
-
-# Shared Jinja2 template renderer — imported by every router
-templates = Jinja2Templates(directory="templates")
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -56,7 +52,7 @@ def filter_by_workflow(checkpoints: list[dict], workflow_id: str) -> list[dict]:
 # ── Datetime ───────────────────────────────────────────────────────────────────
 
 def to_ist(dt_str: str | None) -> str | None:
-    """Convert a UTC datetime string from Supabase to IST (same format for template slicing)."""
+    """Convert a UTC datetime string from Supabase to IST."""
     if not dt_str:
         return dt_str
     try:
@@ -66,19 +62,6 @@ def to_ist(dt_str: str | None) -> str | None:
         return dt.astimezone(_IST).strftime("%Y-%m-%d %H:%M:%S")
     except Exception:
         return dt_str
-
-
-# ── Template context ───────────────────────────────────────────────────────────
-
-def ctx(request: Request, user: dict | None, **kwargs) -> dict:
-    """Base template context including auth/role flags."""
-    return {
-        "request": request,
-        "user": user,
-        "is_admin": state.is_admin(user),
-        "is_super_admin": state.is_super_admin(user),
-        **kwargs,
-    }
 
 
 # ── Job file helpers ───────────────────────────────────────────────────────────

@@ -1,6 +1,9 @@
 """Global in-memory state: caches for workflows, checkpoints, admins, active jobs."""
 
+from __future__ import annotations
+
 import asyncio
+import os
 import tempfile
 from pathlib import Path
 
@@ -8,32 +11,31 @@ import db
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
-SUPER_ADMIN = "abhishek.jain@leadschool.in"
+_DEFAULT_SUPER_ADMINS = "abhishek.jain@leadschool.in,jainabhishek356@gmail.com"
 
-# Temp directory for per-job files (page images, findings.json, job.json)
+
+def _load_super_admins() -> set[str]:
+    raw = os.getenv("SUPER_ADMINS", _DEFAULT_SUPER_ADMINS)
+    return {e.strip().lower() for e in raw.split(",") if e.strip()}
+
+
+SUPER_ADMINS: set[str] = _load_super_admins()
+
+# Temp directory for per-job files (CIC/AK job.json until Phase 3 moves them to Supabase)
 _JOBS_DIR = Path(tempfile.gettempdir()) / "checkpoint_jobs"
 _JOBS_DIR.mkdir(exist_ok=True)
 
-# Review-run job IDs with a background processing task currently running in THIS
-# process. Guards against double-launching the same run (e.g. a double-click, or
-# Resume racing an already-live task). This is process-local, in-memory state —
-# it assumes a single backend instance/worker (matches render.yaml's --workers 1).
-# If the service is ever scaled to multiple instances, this guard (and the
-# subscriber queues below) would need to move to something shared like Redis.
+# Job IDs with a background processing task currently running in THIS process.
+# Assumes a single backend worker (--workers 1 in Dockerfile / railway.json).
 _ACTIVE_JOBS: set[str] = set()
 
 # Live-view fan-out for review runs: each SSE connection that attaches while a
 # run is still processing gets its own queue, fed by the background task via
-# publish(). Processing itself never depends on a queue existing — closing every
-# browser tab watching a run does not stop it; queues are purely for live viewers.
+# publish(). Closing every browser tab watching a run does not stop it.
 _JOB_SUBSCRIBERS: dict[str, list["asyncio.Queue"]] = {}
 
-# Task handles for currently-running review runs, keyed by job_id — this is what
-# lets the "Ongoing tasks" admin page actually cancel one (task.cancel()).
-# Deliberately separate from _ACTIVE_JOBS: only the review-run engine populates
-# this, so CIC/AK runs (which still process inline within their SSE request,
-# with no detached task to hold onto) are simply absent from it rather than
-# needing a fake entry.
+# Task handles for currently-running background runs, keyed by job_id — lets
+# the "Ongoing tasks" admin page cancel an active task via task.cancel().
 _RUN_TASKS: dict[str, "asyncio.Task"] = {}
 
 
@@ -60,7 +62,7 @@ def publish(job_id: str, event: str, data: dict) -> None:
         q.put_nowait((event, data))
 
 
-# ── In-memory caches (populated at startup, refreshed after each mutation) ────
+# ── In-memory caches (populated at FastAPI lifespan startup, refreshed on mutation) ─
 
 WORKFLOWS: list[dict] = []
 CHECKPOINTS: list[dict] = []
@@ -93,22 +95,25 @@ def reload_workflows() -> None:
 
 def reload_admins() -> None:
     global ADMINS
-    ADMINS = {a["email"] for a in db.fetch_all_admins()}
+    ADMINS = {a["email"].strip().lower() for a in db.fetch_all_admins() if a.get("email")}
+
+
+def init_caches() -> None:
+    """Load super admins and Supabase caches at application startup."""
+    global SUPER_ADMINS
+    SUPER_ADMINS = _load_super_admins()
+    reload_workflows()
+    reload_checkpoints()
+    reload_admins()
 
 
 # ── Role helpers ───────────────────────────────────────────────────────────────
 
 def is_super_admin(user: dict | None) -> bool:
-    return bool(user) and user.get("email") == SUPER_ADMIN
+    email = (user or {}).get("email", "").strip().lower()
+    return bool(email) and email in SUPER_ADMINS
 
 
 def is_admin(user: dict | None) -> bool:
-    return bool(user) and (
-        user.get("email") == SUPER_ADMIN or user.get("email") in ADMINS
-    )
-
-
-# ── Populate caches at import time ────────────────────────────────────────────
-reload_workflows()
-reload_checkpoints()
-reload_admins()
+    email = (user or {}).get("email", "").strip().lower()
+    return bool(email) and (email in SUPER_ADMINS or email in ADMINS)

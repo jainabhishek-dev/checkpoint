@@ -1,26 +1,18 @@
-"""CIC workflow routes: /cic-check, /cic-process/{id}, /cic-stream/{id},
-/cic-job/{id}/{ver}/{page}.
-"""
+"""CIC workflow SSE & live page image routes: /cic-stream/{id}, /cic-job/{id}/{ver}/{page}."""
 
 import asyncio
 import json
 import re
 from functools import partial
 
-from fastapi import APIRouter, Form, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.requests import Request
-from typing import Annotated
-
-import uuid
 
 import auth
 import state
-from utils import ctx, ensure_job_dir, load_job, save_job, templates
-from services.drive_service import (
-    get_file_as_pdf, get_pdf_bytes_by_id,
-    fetch_drive_comments_with_pages, extract_pdf_annotations,
-)
+from utils import ensure_job_dir, load_job, save_job
+from services.drive_service import get_pdf_bytes_by_id, extract_pdf_annotations
 from services.cic_ai import run_cic_check, run_cic_global_check
 from services.history_saver import apply_cic_verdict, save_cic_run_to_history
 
@@ -267,106 +259,6 @@ async def _stream_cic_processing(job_id: str, token: dict):
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
 
-@router.post("/cic-check", response_class=HTMLResponse)
-async def run_cic_check_route(
-    request: Request,
-    workflow_id: Annotated[str, Form()],
-    commented_url: Annotated[str, Form()],
-    revised_url: Annotated[str, Form()],
-):
-    """Validate CIC inputs, fetch comments, create job, redirect to processing page."""
-    user = auth.get_current_user(request)
-    token = auth.get_token(request)
-
-    if not user or not token:
-        return RedirectResponse(url="/login", status_code=303)
-
-    workflow = next((w for w in state.WORKFLOWS if w["id"] == workflow_id), None)
-    if not workflow or workflow.get("type") != "cic":
-        return RedirectResponse(url="/?error=Invalid+CIC+workflow.", status_code=303)
-
-    commented_url = commented_url.strip()
-    revised_url = revised_url.strip()
-    if not commented_url or not revised_url:
-        return RedirectResponse(url=f"/?workflow={workflow_id}&error=Both+file+URLs+are+required.", status_code=303)
-
-    loop = asyncio.get_running_loop()
-
-    try:
-        f1_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, commented_url))
-    except Exception as exc:
-        err = str(exc)
-        if "invalid_grant" in err or "Token has been expired" in err:
-            request.session.clear()
-            return RedirectResponse(url="/login", status_code=303)
-        return RedirectResponse(url=f"/?workflow={workflow_id}&error=Commented+file+error:+{err}", status_code=303)
-
-    try:
-        f2_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, revised_url))
-    except Exception as exc:
-        err = str(exc)
-        if "invalid_grant" in err or "Token has been expired" in err:
-            request.session.clear()
-            return RedirectResponse(url="/login", status_code=303)
-        return RedirectResponse(url=f"/?workflow={workflow_id}&error=Revised+file+error:+{err}", status_code=303)
-
-    if f1_data["file_type"] != "pdf":
-        return RedirectResponse(url=f"/?workflow={workflow_id}&error=Commented+file+must+be+a+PDF.", status_code=303)
-    if f2_data["file_type"] != "pdf":
-        return RedirectResponse(url=f"/?workflow={workflow_id}&error=Revised+file+must+be+a+PDF.", status_code=303)
-
-    try:
-        comments = await loop.run_in_executor(
-            None, partial(fetch_drive_comments_with_pages, token, f1_data["file_id"])
-        )
-    except Exception as exc:
-        err = str(exc)
-        return RedirectResponse(url=f"/?workflow={workflow_id}&error=Could+not+fetch+comments:+{err}", status_code=303)
-
-    if not comments:
-        return RedirectResponse(
-            url=f"/?workflow={workflow_id}&error=No+unresolved+comments+found+on+the+commented+file.",
-            status_code=303,
-        )
-
-    job_id = uuid.uuid4().hex
-    save_job(job_id, {
-        "job_type": "cic",
-        "workflow_id": workflow_id,
-        "workflow_name": workflow["name"],
-        "checked_by": user["email"],
-        "commented_file_id": f1_data["file_id"],
-        "commented_file_title": f1_data["title"],
-        "commented_drive_url": commented_url,
-        "revised_file_id": f2_data["file_id"],
-        "revised_file_title": f2_data["title"],
-        "revised_drive_url": revised_url,
-        "comments": comments,
-        "status": "processing",
-    })
-
-    return RedirectResponse(url=f"/cic-process/{job_id}", status_code=303)
-
-
-@router.get("/cic-process/{job_id}", response_class=HTMLResponse)
-async def show_cic_process(request: Request, job_id: str):
-    user = auth.get_current_user(request)
-    if not user:
-        return RedirectResponse(url="/login")
-
-    job = load_job(job_id)
-    if not job:
-        return RedirectResponse(url="/?error=Job+not+found.+Please+run+a+new+check.")
-
-    return templates.TemplateResponse("cic_process.html", ctx(
-        request, user,
-        job_id=job_id,
-        commented_title=job.get("commented_file_title", ""),
-        revised_title=job.get("revised_file_title", ""),
-        total_comments=len(job.get("comments", [])),
-    ))
-
-
 @router.get("/cic-stream/{job_id}")
 async def stream_cic_processing(request: Request, job_id: str):
     """SSE endpoint for CIC job streaming."""
@@ -374,7 +266,7 @@ async def stream_cic_processing(request: Request, job_id: str):
     token = auth.get_token(request)
 
     if not user or not token:
-        return RedirectResponse(url="/login")
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
 
     if job_id in state._ACTIVE_JOBS:
         async def _already_running():
@@ -393,8 +285,10 @@ async def stream_cic_processing(request: Request, job_id: str):
 
 
 @router.get("/cic-job/{job_id}/{file_version}/{page_num}")
-async def serve_cic_page_image(job_id: str, file_version: str, page_num: int):
+async def serve_cic_page_image(request: Request, job_id: str, file_version: str, page_num: int):
     """Serve a CIC page image from disk. file_version is 'f1' or 'f2'."""
+    if not auth.get_current_user(request):
+        raise HTTPException(status_code=401, detail="Not authenticated")
     if file_version not in ("f1", "f2"):
         raise HTTPException(status_code=400, detail="file_version must be f1 or f2")
     job_dir = state._JOBS_DIR / job_id

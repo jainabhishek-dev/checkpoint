@@ -9,9 +9,7 @@ import json
 import re
 import uuid
 from functools import partial
-from typing import Annotated
-
-from fastapi import APIRouter, Body, Form, HTTPException
+from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import Request
 
@@ -19,7 +17,7 @@ import auth
 import db
 import state
 from utils import (
-    ctx, ensure_job_dir, filter_by_workflow, group_by_category,
+    filter_by_workflow, group_by_category,
     load_job, next_checkpoint_id, save_job, slugify, to_ist,
     cascade_delete_workflow,
 )
@@ -82,29 +80,42 @@ async def get_me(request: Request):
 async def proxy_drive_image(request: Request, file_id: str):
     """Proxy a Drive page image using an authenticated httpx fetch.
 
-    LEAD School's Google Workspace blocks unauthenticated Drive access at the
-    domain level — even 'anyone with the link' files redirect to sign-in for
-    anonymous requests. Uses the user's OAuth Bearer token with the Drive REST
-    API directly (no google-api-python-client Resource object, ~15 MB overhead
-    eliminated vs the old proxy). Works for both @leadschool.in and @lbpl.co.in.
+    Automatically refreshes the user's OAuth access token if expired (using the
+    stored refresh_token) so Drive images keep loading past the 1-hour mark.
     """
     token = auth.get_token(request)
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated")
+
     import httpx
-    try:
-        access_token = token.get("access_token", "")
+    from google.auth.transport.requests import Request as GoogleAuthRequest
+    from services.drive_service import _build_credentials
+
+    access_token = token.get("access_token", "")
+    loop = asyncio.get_running_loop()
+
+    async def _fetch(bearer: str) -> httpx.Response:
         async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
-            resp = await client.get(
+            return await client.get(
                 f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media",
-                headers={"Authorization": f"Bearer {access_token}"},
+                headers={"Authorization": f"Bearer {bearer}"},
             )
-            resp.raise_for_status()
+
+    try:
+        resp = await _fetch(access_token)
+        if resp.status_code == 401 and token.get("refresh_token"):
+            creds = _build_credentials(token)
+            await loop.run_in_executor(None, creds.refresh, GoogleAuthRequest())
+            if creds.token:
+                access_token = creds.token
+                updated_token = dict(token)
+                updated_token["access_token"] = creds.token
+                request.session["token"] = updated_token
+                resp = await _fetch(access_token)
+        resp.raise_for_status()
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Drive fetch failed: {e}")
-    content_type = resp.headers.get("content-type", "unknown")
-    is_html = "text/html" in content_type
-    print(f"[drive-image] id={file_id} status={resp.status_code} type={content_type} size={len(resp.content)} is_html={is_html}")
+
     return Response(content=resp.content, media_type="image/jpeg", headers={
         "Cache-Control": "private, max-age=3600",
     })
@@ -149,9 +160,10 @@ async def api_preview_prompt(request: Request, body: dict = Body(...)):
     checkpoints = [state.CHECKPOINT_MAP[cid] for cid in checkpoint_ids if cid in state.CHECKPOINT_MAP]
     page_cps = [cp for cp in checkpoints if cp.get("scope") != "document"]
     doc_cps = [cp for cp in checkpoints if cp.get("scope") == "document"]
+    wf_persona = wf.get("persona") or None
     return {
-        "page_prompt": _build_vision_prompt(page_cps, "{page_num}", wf.get("name", "")) if page_cps else "",
-        "doc_prompt": _build_document_prompt(doc_cps) if doc_cps else "",
+        "page_prompt": _build_vision_prompt(page_cps, "{page_num}", wf.get("name", ""), persona=wf_persona) if page_cps else "",
+        "doc_prompt": _build_document_prompt(doc_cps, persona=wf_persona) if doc_cps else "",
     }
 
 
@@ -808,6 +820,7 @@ async def api_admin_add_workflow(request: Request, body: dict = Body(...)):
     user = _require_admin(request)
     name = (body.get("name") or "").strip()
     description = (body.get("description") or "").strip()
+    persona = (body.get("persona") or "").strip() or None
     ai_notes = (body.get("ai_notes") or "").strip()
     action = body.get("action", "manual")
     wf_type = body.get("type", "review")
@@ -834,6 +847,7 @@ async def api_admin_add_workflow(request: Request, body: dict = Body(...)):
             raise HTTPException(status_code=500, detail=str(exc))
 
         db.insert_workflow({"id": wf_id, "name": name, "description": description,
+                            "persona": persona,
                             "sort_order": sort_order, "created_by": user["email"],
                             "type": wf_type if wf_type in ("review", "cic", "ak_review") else "review"})
 
@@ -859,6 +873,7 @@ async def api_admin_add_workflow(request: Request, body: dict = Body(...)):
         return {"ok": True, "workflow_id": wf_id, "checkpoint_count": len(result.get("checkpoints", []))}
 
     db.insert_workflow({"id": wf_id, "name": name, "description": description,
+                        "persona": persona,
                         "sort_order": sort_order, "created_by": user["email"],
                         "type": wf_type if wf_type in ("review", "cic", "ak_review") else "review"})
     state.reload_workflows()
@@ -870,10 +885,14 @@ async def api_admin_edit_workflow(request: Request, wf_id: str, body: dict = Bod
     _require_admin(request)
     name = (body.get("name") or "").strip()
     description = (body.get("description") or "").strip()
+    persona = (body.get("persona") or "").strip() or None
     if not name:
         raise HTTPException(status_code=400, detail="Workflow name is required.")
     try:
-        db.update_workflow(wf_id, {"name": name, "description": description})
+        fields: dict = {"name": name, "description": description}
+        if "persona" in body:
+            fields["persona"] = persona
+        db.update_workflow(wf_id, fields)
         state.reload_workflows()
         return {"ok": True}
     except Exception as exc:

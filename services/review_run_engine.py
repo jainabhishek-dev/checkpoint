@@ -11,6 +11,8 @@ is what makes both "resume from where it stopped" and "show up in History
 while still running or after dying mid-way" possible.
 """
 
+from __future__ import annotations
+
 import asyncio
 import os
 import uuid
@@ -72,8 +74,14 @@ async def create_run(
 
     page_cps = [cp for cp in selected_checkpoints if cp.get("scope") != "document"]
     doc_cps = [cp for cp in selected_checkpoints if cp.get("scope") == "document"]
-    page_prompt = custom_page_prompt or _build_vision_prompt(page_cps, "{page_num}", workflow.get("name", ""))
-    doc_prompt = custom_doc_prompt or (_build_document_prompt(doc_cps) if doc_cps else "")
+    wf_persona = workflow.get("persona") or None
+    page_prompt = custom_page_prompt or (
+        _build_vision_prompt(page_cps, "{page_num}", workflow.get("name", ""), persona=wf_persona)
+        if page_cps else ""
+    )
+    doc_prompt = custom_doc_prompt or (
+        _build_document_prompt(doc_cps, persona=wf_persona) if doc_cps else ""
+    )
 
     job_id = uuid.uuid4().hex
     run_row = {
@@ -174,6 +182,7 @@ async def _insert_findings(
 
 async def _review_findings(
     loop, page_num: int | None, findings: list[dict], media_bytes: bytes, is_document: bool,
+    persona: str | None = None,
 ) -> list[dict]:
     """Run the AI review pass on already-inserted findings, persist each verdict,
     and return the {finding_id, verdict, reason} rows (the shape the frontend's
@@ -181,9 +190,9 @@ async def _review_findings(
     if not findings:
         return []
     if is_document:
-        reviews = await loop.run_in_executor(None, partial(run_document_review, media_bytes, findings))
+        reviews = await loop.run_in_executor(None, partial(run_document_review, media_bytes, findings, persona))
     else:
-        reviews = await loop.run_in_executor(None, partial(run_vision_review, media_bytes, findings, page_num))
+        reviews = await loop.run_in_executor(None, partial(run_vision_review, media_bytes, findings, page_num, persona))
 
     review_map = {r["finding_id"]: r for r in reviews}
     applied = []
@@ -220,6 +229,8 @@ async def process_run(job_id: str, token: dict) -> None:
         page_checkpoints = [cp for cp in selected_checkpoints if cp.get("scope") != "document"]
         doc_checkpoints = [cp for cp in selected_checkpoints if cp.get("scope") == "document"]
         workflow_name = run.get("workflow_name") or run.get("workflow_id", "")
+        wf_obj = next((w for w in state.WORKFLOWS if w["id"] == run.get("workflow_id")), {})
+        wf_persona = wf_obj.get("persona") or None
 
         try:
             file_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, run["drive_url"]))
@@ -288,7 +299,7 @@ async def process_run(job_id: str, token: dict) -> None:
                         )
                     ai_future = loop.run_in_executor(
                         None, partial(run_vision_check, img_bytes, page_checkpoints, page_num,
-                                      workflow_name, run.get("page_prompt") or None)
+                                      workflow_name, run.get("page_prompt") or None, wf_persona)
                     )
 
                     drive_file_id = None
@@ -310,7 +321,7 @@ async def process_run(job_id: str, token: dict) -> None:
                     state.publish(job_id, "page_findings", {"page": page_num, "findings": findings})
 
                     if findings:
-                        reviews = await _review_findings(loop, page_num, findings, img_bytes, is_document=False)
+                        reviews = await _review_findings(loop, page_num, findings, img_bytes, is_document=False, persona=wf_persona)
                         state.publish(job_id, "page_review", {"page": page_num, "reviews": reviews})
 
                     await loop.run_in_executor(None, partial(db.update_run, job_id, {
@@ -345,13 +356,13 @@ async def process_run(job_id: str, token: dict) -> None:
                 )
                 doc_pdf_bytes = doc_file_data["pdf_bytes"]
                 doc_findings = await loop.run_in_executor(
-                    None, partial(run_document_check, doc_pdf_bytes, doc_checkpoints, run.get("doc_prompt") or None)
+                    None, partial(run_document_check, doc_pdf_bytes, doc_checkpoints, run.get("doc_prompt") or None, wf_persona)
                 )
                 doc_findings = await _insert_findings(loop, job_id, None, doc_findings, is_document=True)
                 state.publish(job_id, "document_findings", {"findings": doc_findings})
 
                 if doc_findings:
-                    doc_reviews = await _review_findings(loop, None, doc_findings, doc_pdf_bytes, is_document=True)
+                    doc_reviews = await _review_findings(loop, None, doc_findings, doc_pdf_bytes, is_document=True, persona=wf_persona)
                     state.publish(job_id, "document_review", {"reviews": doc_reviews})
 
                 await loop.run_in_executor(None, partial(db.update_run, job_id, {

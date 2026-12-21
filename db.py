@@ -1,9 +1,12 @@
-"""Supabase data-access helpers using httpx REST API directly."""
+"""Supabase data-access helpers using a pooled httpx REST client."""
+
+from __future__ import annotations
 
 import os
 import httpx
 
 _HEADERS_CACHE: dict | None = None
+_CLIENT: httpx.Client | None = None
 
 
 def _headers() -> dict:
@@ -13,13 +16,33 @@ def _headers() -> dict:
         key = os.getenv("SUPABASE_KEY")
         if not url or not key:
             raise RuntimeError("SUPABASE_URL and SUPABASE_KEY must be set")
-        _HEADERS_CACHE = {
+        headers = {
             "apikey": key,
-            "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
             "Prefer": "return=representation",
         }
+        # New Supabase opaque API keys (sb_secret_... / sb_publishable_...) must
+        # ONLY be sent via the `apikey` header — passing them in `Authorization:
+        # Bearer` makes PostgREST try to decode them as a JWT and reject them.
+        # Keep `Authorization: Bearer` only for legacy JWT keys (eyJ...).
+        if not key.startswith("sb_"):
+            headers["Authorization"] = f"Bearer {key}"
+        _HEADERS_CACHE = headers
     return _HEADERS_CACHE
+
+
+def _client() -> httpx.Client:
+    global _CLIENT
+    if _CLIENT is None:
+        _CLIENT = httpx.Client(timeout=15)
+    return _CLIENT
+
+
+def close_client() -> None:
+    global _CLIENT
+    if _CLIENT is not None:
+        _CLIENT.close()
+        _CLIENT = None
 
 
 def _base_url() -> str:
@@ -27,8 +50,10 @@ def _base_url() -> str:
     return f"{url}/rest/v1"
 
 
+# ── Checkpoint helpers ────────────────────────────────────────────────────────
+
 def fetch_all_checkpoints() -> list[dict]:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/checkpoints",
         headers=_headers(),
         params={"order": "sort_order"},
@@ -39,7 +64,7 @@ def fetch_all_checkpoints() -> list[dict]:
 
 
 def insert_checkpoint(row: dict) -> dict:
-    resp = httpx.post(
+    resp = _client().post(
         f"{_base_url()}/checkpoints",
         headers=_headers(),
         json=row,
@@ -51,7 +76,7 @@ def insert_checkpoint(row: dict) -> dict:
 
 
 def update_checkpoint(cp_id: str, fields: dict) -> dict:
-    resp = httpx.patch(
+    resp = _client().patch(
         f"{_base_url()}/checkpoints",
         headers=_headers(),
         params={"id": f"eq.{cp_id}"},
@@ -64,7 +89,7 @@ def update_checkpoint(cp_id: str, fields: dict) -> dict:
 
 
 def delete_checkpoint(cp_id: str) -> None:
-    resp = httpx.delete(
+    resp = _client().delete(
         f"{_base_url()}/checkpoints",
         headers=_headers(),
         params={"id": f"eq.{cp_id}"},
@@ -76,7 +101,7 @@ def delete_checkpoint(cp_id: str) -> None:
 # ── Workflow helpers ──────────────────────────────────────────────────────────
 
 def fetch_all_workflows() -> list[dict]:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/workflows",
         headers=_headers(),
         params={"order": "sort_order"},
@@ -87,7 +112,7 @@ def fetch_all_workflows() -> list[dict]:
 
 
 def insert_workflow(row: dict) -> dict:
-    resp = httpx.post(
+    resp = _client().post(
         f"{_base_url()}/workflows",
         headers=_headers(),
         json=row,
@@ -99,7 +124,7 @@ def insert_workflow(row: dict) -> dict:
 
 
 def update_workflow(wf_id: str, fields: dict) -> dict:
-    resp = httpx.patch(
+    resp = _client().patch(
         f"{_base_url()}/workflows",
         headers=_headers(),
         params={"id": f"eq.{wf_id}"},
@@ -112,7 +137,7 @@ def update_workflow(wf_id: str, fields: dict) -> dict:
 
 
 def delete_workflow(wf_id: str) -> None:
-    resp = httpx.delete(
+    resp = _client().delete(
         f"{_base_url()}/workflows",
         headers=_headers(),
         params={"id": f"eq.{wf_id}"},
@@ -123,7 +148,7 @@ def delete_workflow(wf_id: str) -> None:
 
 def fetch_checkpoints_by_workflow(wf_id: str) -> list[dict]:
     """Fetch all checkpoints whose workflows array contains wf_id."""
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/checkpoints",
         headers=_headers(),
         params={"workflows": f'cs.{{"{wf_id}"}}'},
@@ -136,7 +161,7 @@ def fetch_checkpoints_by_workflow(wf_id: str) -> list[dict]:
 # ── Admin helpers ─────────────────────────────────────────────────────────────
 
 def fetch_all_admins() -> list[dict]:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/admins",
         headers=_headers(),
         params={"order": "added_at"},
@@ -147,7 +172,7 @@ def fetch_all_admins() -> list[dict]:
 
 
 def insert_admin(row: dict) -> dict:
-    resp = httpx.post(
+    resp = _client().post(
         f"{_base_url()}/admins",
         headers=_headers(),
         json=row,
@@ -159,7 +184,7 @@ def insert_admin(row: dict) -> dict:
 
 
 def delete_admin(email: str) -> None:
-    resp = httpx.delete(
+    resp = _client().delete(
         f"{_base_url()}/admins",
         headers=_headers(),
         params={"email": f"eq.{email}"},
@@ -171,7 +196,7 @@ def delete_admin(email: str) -> None:
 # ── Run history helpers ───────────────────────────────────────────────────────
 
 def insert_run(row: dict) -> None:
-    resp = httpx.post(
+    resp = _client().post(
         f"{_base_url()}/runs",
         headers=_headers(),
         json=row,
@@ -182,7 +207,7 @@ def insert_run(row: dict) -> None:
 
 def update_run(run_id: str, fields: dict) -> None:
     """PATCH arbitrary fields on a run row (status, progress, totals, etc.)."""
-    resp = httpx.patch(
+    resp = _client().patch(
         f"{_base_url()}/runs",
         headers=_headers(),
         params={"id": f"eq.{run_id}"},
@@ -194,7 +219,7 @@ def update_run(run_id: str, fields: dict) -> None:
 
 def insert_run_pages(rows: list[dict]) -> None:
     """Batch-insert all page image records for a run in one call."""
-    resp = httpx.post(
+    resp = _client().post(
         f"{_base_url()}/run_pages",
         headers=_headers(),
         json=rows,
@@ -204,10 +229,8 @@ def insert_run_pages(rows: list[dict]) -> None:
 
 
 def delete_run_page(run_id: str, page_num: int) -> None:
-    """Delete any existing page-image record for this page. Called before
-    reprocessing a page on resume so a retry can't leave two Drive image
-    records (one orphaned) for the same page_num."""
-    resp = httpx.delete(
+    """Delete any existing page-image record for this page before reprocessing on resume."""
+    resp = _client().delete(
         f"{_base_url()}/run_pages",
         headers=_headers(),
         params={"run_id": f"eq.{run_id}", "page_num": f"eq.{page_num}"},
@@ -217,16 +240,13 @@ def delete_run_page(run_id: str, page_num: int) -> None:
 
 
 def delete_run_findings_for_slot(run_id: str, page_num: int | None) -> None:
-    """Delete any existing findings for a specific page (or the document-level
-    slot when page_num is None). Called before reprocessing that page/step on
-    resume — makes it idempotent instead of appending duplicate finding rows
-    if a previous attempt inserted findings but failed before finishing review."""
+    """Delete any existing findings for a specific page (or document-level slot)."""
     params = {"run_id": f"eq.{run_id}"}
     if page_num is None:
         params["page_num"] = "is.null"
     else:
         params["page_num"] = f"eq.{page_num}"
-    resp = httpx.delete(
+    resp = _client().delete(
         f"{_base_url()}/run_findings",
         headers=_headers(),
         params=params,
@@ -236,10 +256,8 @@ def delete_run_findings_for_slot(run_id: str, page_num: int | None) -> None:
 
 
 def insert_run_findings(rows: list[dict]) -> list[dict]:
-    """Insert findings and return the inserted rows (including their generated ids),
-    in the same order as `rows` — callers rely on this to correlate findings with
-    their real Supabase id for the AI review pass and for later /findings/{id}/review calls."""
-    resp = httpx.post(
+    """Insert findings and return the inserted rows (including their generated ids)."""
+    resp = _client().post(
         f"{_base_url()}/run_findings",
         headers=_headers(),
         json=rows,
@@ -254,7 +272,7 @@ def fetch_runs(workflow_id: str | None = None) -> list[dict]:
     params: dict = {"order": "created_at.desc"}
     if workflow_id:
         params["workflow_id"] = f"eq.{workflow_id}"
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/runs",
         headers=_headers(),
         params=params,
@@ -273,13 +291,12 @@ def _parse_total_count(content_range: str | None) -> int:
 
 
 def _fetch_page(table: str, workflow_id: str | None, limit: int, offset: int) -> tuple[list[dict], int]:
-    """Fetch one page of rows from `table` (most recent first) plus the total
-    row count, via PostgREST's native limit/offset + `Prefer: count=exact`."""
+    """Fetch one page of rows from `table` (most recent first) plus exact total count."""
     params: dict = {"order": "created_at.desc", "limit": str(limit), "offset": str(offset)}
     if workflow_id:
         params["workflow_id"] = f"eq.{workflow_id}"
     headers = {**_headers(), "Prefer": "count=exact"}
-    resp = httpx.get(f"{_base_url()}/{table}", headers=headers, params=params, timeout=10)
+    resp = _client().get(f"{_base_url()}/{table}", headers=headers, params=params, timeout=10)
     resp.raise_for_status()
     return resp.json(), _parse_total_count(resp.headers.get("content-range"))
 
@@ -296,10 +313,8 @@ def fetch_ak_runs_page(workflow_id: str | None, limit: int, offset: int) -> tupl
     return _fetch_page("ak_runs", workflow_id, limit, offset)
 
 
-
-
 def fetch_run(run_id: str) -> dict | None:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/runs",
         headers=_headers(),
         params={"id": f"eq.{run_id}", "limit": "1"},
@@ -311,7 +326,7 @@ def fetch_run(run_id: str) -> dict | None:
 
 
 def fetch_run_pages(run_id: str) -> list[dict]:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/run_pages",
         headers=_headers(),
         params={"run_id": f"eq.{run_id}", "order": "page_num"},
@@ -323,7 +338,7 @@ def fetch_run_pages(run_id: str) -> list[dict]:
 
 def fetch_all_run_page_image_ids() -> list[str]:
     """Return all drive_file_id values from run_pages (for permission backfill)."""
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/run_pages",
         headers=_headers(),
         params={"select": "drive_file_id", "drive_file_id": "not.is.null"},
@@ -335,7 +350,7 @@ def fetch_all_run_page_image_ids() -> list[str]:
 
 def fetch_all_cic_page_image_ids() -> list[str]:
     """Return all drive_file_id values from cic_run_pages (for permission backfill)."""
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/cic_run_pages",
         headers=_headers(),
         params={"select": "drive_file_id", "drive_file_id": "not.is.null"},
@@ -346,7 +361,7 @@ def fetch_all_cic_page_image_ids() -> list[str]:
 
 
 def fetch_run_findings(run_id: str) -> list[dict]:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/run_findings",
         headers=_headers(),
         params={"run_id": f"eq.{run_id}", "order": "page_num.asc.nullslast,id.asc"},
@@ -359,7 +374,7 @@ def fetch_run_findings(run_id: str) -> list[dict]:
 # ── CIC run helpers ───────────────────────────────────────────────────────────
 
 def insert_cic_run(row: dict) -> None:
-    resp = httpx.post(
+    resp = _client().post(
         f"{_base_url()}/cic_runs",
         headers=_headers(),
         json=row,
@@ -370,7 +385,7 @@ def insert_cic_run(row: dict) -> None:
 
 def insert_cic_run_pages(rows: list[dict]) -> None:
     """Batch-insert all page image records for a CIC run."""
-    resp = httpx.post(
+    resp = _client().post(
         f"{_base_url()}/cic_run_pages",
         headers=_headers(),
         json=rows,
@@ -381,7 +396,7 @@ def insert_cic_run_pages(rows: list[dict]) -> None:
 
 def insert_cic_comments(rows: list[dict]) -> None:
     """Batch-insert all comment verdict records for a CIC run."""
-    resp = httpx.post(
+    resp = _client().post(
         f"{_base_url()}/cic_comments",
         headers=_headers(),
         json=rows,
@@ -395,7 +410,7 @@ def fetch_cic_runs(workflow_id: str | None = None) -> list[dict]:
     params: dict = {"order": "created_at.desc"}
     if workflow_id:
         params["workflow_id"] = f"eq.{workflow_id}"
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/cic_runs",
         headers=_headers(),
         params=params,
@@ -406,7 +421,7 @@ def fetch_cic_runs(workflow_id: str | None = None) -> list[dict]:
 
 
 def fetch_cic_run(run_id: str) -> dict | None:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/cic_runs",
         headers=_headers(),
         params={"id": f"eq.{run_id}", "limit": "1"},
@@ -418,7 +433,7 @@ def fetch_cic_run(run_id: str) -> dict | None:
 
 
 def fetch_cic_run_pages(run_id: str) -> list[dict]:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/cic_run_pages",
         headers=_headers(),
         params={"run_id": f"eq.{run_id}", "order": "page_num,file_version"},
@@ -429,7 +444,7 @@ def fetch_cic_run_pages(run_id: str) -> list[dict]:
 
 
 def fetch_cic_comments(run_id: str) -> list[dict]:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/cic_comments",
         headers=_headers(),
         params={"run_id": f"eq.{run_id}", "order": "page_resolved.asc.nullslast,id.asc"},
@@ -439,21 +454,9 @@ def fetch_cic_comments(run_id: str) -> list[dict]:
     return resp.json()
 
 
-def update_run(run_id: str, fields: dict) -> None:
-    """PATCH arbitrary fields on a run row (e.g. back-fill drive_folder_id)."""
-    resp = httpx.patch(
-        f"{_base_url()}/runs",
-        headers=_headers(),
-        params={"id": f"eq.{run_id}"},
-        json=fields,
-        timeout=10,
-    )
-    resp.raise_for_status()
-
-
 def update_cic_run(run_id: str, fields: dict) -> None:
     """PATCH arbitrary fields on a cic_run row (e.g. back-fill drive_folder_id)."""
-    resp = httpx.patch(
+    resp = _client().patch(
         f"{_base_url()}/cic_runs",
         headers=_headers(),
         params={"id": f"eq.{run_id}"},
@@ -465,7 +468,7 @@ def update_cic_run(run_id: str, fields: dict) -> None:
 
 def update_finding_review(finding_id: str, review_status: str, review_comment: str) -> None:
     """Overwrite the review verdict and comment on a single finding."""
-    resp = httpx.patch(
+    resp = _client().patch(
         f"{_base_url()}/run_findings",
         headers=_headers(),
         params={"id": f"eq.{finding_id}"},
@@ -478,7 +481,7 @@ def update_finding_review(finding_id: str, review_status: str, review_comment: s
 # ── AK Review run helpers ─────────────────────────────────────────────────────
 
 def insert_ak_run(row: dict) -> None:
-    resp = httpx.post(
+    resp = _client().post(
         f"{_base_url()}/ak_runs",
         headers=_headers(),
         json=row,
@@ -489,7 +492,7 @@ def insert_ak_run(row: dict) -> None:
 
 def insert_ak_question_results(rows: list[dict]) -> None:
     """Batch-insert all question result records for an AK run."""
-    resp = httpx.post(
+    resp = _client().post(
         f"{_base_url()}/ak_question_results",
         headers=_headers(),
         json=rows,
@@ -503,7 +506,7 @@ def fetch_ak_runs(workflow_id: str | None = None) -> list[dict]:
     params: dict = {"order": "created_at.desc"}
     if workflow_id:
         params["workflow_id"] = f"eq.{workflow_id}"
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/ak_runs",
         headers=_headers(),
         params=params,
@@ -514,7 +517,7 @@ def fetch_ak_runs(workflow_id: str | None = None) -> list[dict]:
 
 
 def fetch_ak_run(run_id: str) -> dict | None:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/ak_runs",
         headers=_headers(),
         params={"id": f"eq.{run_id}", "limit": "1"},
@@ -526,7 +529,7 @@ def fetch_ak_run(run_id: str) -> dict | None:
 
 
 def fetch_ak_question_results(run_id: str) -> list[dict]:
-    resp = httpx.get(
+    resp = _client().get(
         f"{_base_url()}/ak_question_results",
         headers=_headers(),
         params={"run_id": f"eq.{run_id}", "order": "id.asc"},
@@ -538,7 +541,7 @@ def fetch_ak_question_results(run_id: str) -> list[dict]:
 
 def update_ak_run(run_id: str, fields: dict) -> None:
     """PATCH arbitrary fields on an ak_run row."""
-    resp = httpx.patch(
+    resp = _client().patch(
         f"{_base_url()}/ak_runs",
         headers=_headers(),
         params={"id": f"eq.{run_id}"},

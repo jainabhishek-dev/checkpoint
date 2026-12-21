@@ -1,15 +1,15 @@
 """AI functions for the Review workflow (vision check/review + document check/review)."""
 
+from __future__ import annotations
+
 import os
 from io import BytesIO
 
 from services.ai_client import load_model_config, parse_response
 
-# ── Vision prompt ─────────────────────────────────────────────────────────────
+# ── Prompt templates (no hardcoded org/persona — supplied per workflow) ───────
 
 _VISION_PROMPT_TEMPLATE = (
-    'You are a professional content reviewer for LEAD, an educational publishing house'
-    ' specialising in "{workflow_name}".\n\n'
     "Review the document page image against ONLY these checkpoints:\n\n"
     "{rules}\n\n"
     "INSTRUCTIONS:\n"
@@ -26,9 +26,7 @@ _VISION_PROMPT_TEMPLATE = (
     "Return [] if no violations found on this page."
 )
 
-REVIEW_PROMPT = """You are a quality reviewer for LEAD, an educational publishing house.
-
-A vision AI has flagged the following potential errors on this page. Examine the page image carefully and verify each one.
+REVIEW_PROMPT = """A vision AI has flagged the following potential errors on this page. Examine the page image carefully and verify each one.
 
 Findings to review:
 {findings_list}
@@ -43,9 +41,7 @@ Schema:
 
 Keep reason to 10 words or fewer."""
 
-DOCUMENT_PROMPT = """You are a professional reviewer for LEAD, an educational publishing house.
-
-Review the ENTIRE document against ONLY these consistency checks:
+DOCUMENT_PROMPT = """Review the ENTIRE document against ONLY these consistency checks:
 
 {rules}
 
@@ -62,9 +58,7 @@ Schema:
 
 Return [] if no violations found."""
 
-DOCUMENT_REVIEW_PROMPT = """You are a quality reviewer for LEAD, an educational publishing house.
-
-A reviewer has flagged the following potential errors in this document. Examine the document carefully and verify each one.
+DOCUMENT_REVIEW_PROMPT = """A reviewer has flagged the following potential errors in this document. Examine the document carefully and verify each one.
 
 Findings to review:
 {findings_list}
@@ -82,46 +76,63 @@ Keep reason to 10 words or fewer."""
 
 # ── Prompt builders ────────────────────────────────────────────────────────────
 
-def _build_vision_prompt(checkpoints: list[dict], page_num: int, workflow_name: str) -> str:
+def _with_persona(prompt: str, persona: str | None) -> str:
+    cleaned = (persona or "").strip()
+    return f"{cleaned}\n\n{prompt}" if cleaned else prompt
+
+
+def _build_vision_prompt(
+    checkpoints: list[dict],
+    page_num: int | str,
+    workflow_name: str = "",
+    persona: str | None = None,
+) -> str:
     rules = "\n".join(
         f"{i + 1}. [{cp['id']}] {cp['instructions'].strip()}"
         for i, cp in enumerate(checkpoints)
     )
-    return (
+    body = (
         _VISION_PROMPT_TEMPLATE
-        .replace("{workflow_name}", workflow_name)
         .replace("{rules}", rules)
         .replace("{page_num}", str(page_num))
     )
+    return _with_persona(body, persona)
 
 
-def _build_review_prompt(findings: list[dict]) -> str:
+def _build_review_prompt(findings: list[dict], persona: str | None = None) -> str:
     lines = [
         f'{i + 1}. [finding_id: {f["id"]}] Quote: "{f["quote"]}" | Issue: {f["issue"]}'
         for i, f in enumerate(findings)
     ]
-    return REVIEW_PROMPT.format(findings_list="\n".join(lines))
+    return _with_persona(REVIEW_PROMPT.format(findings_list="\n".join(lines)), persona)
 
 
-def _build_document_prompt(checkpoints: list[dict]) -> str:
+def _build_document_prompt(checkpoints: list[dict], persona: str | None = None) -> str:
     rules = "\n".join(
         f"{i + 1}. [{cp['id']}] {cp['instructions'].strip()}"
         for i, cp in enumerate(checkpoints)
     )
-    return DOCUMENT_PROMPT.format(rules=rules)
+    return _with_persona(DOCUMENT_PROMPT.format(rules=rules), persona)
 
 
-def _build_document_review_prompt(findings: list[dict]) -> str:
+def _build_document_review_prompt(findings: list[dict], persona: str | None = None) -> str:
     lines = [
         f'{i + 1}. [finding_id: {f["id"]}] Quote: "{f["quote"]}" | Issue: {f["issue"]}'
         for i, f in enumerate(findings)
     ]
-    return DOCUMENT_REVIEW_PROMPT.format(findings_list="\n".join(lines))
+    return _with_persona(DOCUMENT_REVIEW_PROMPT.format(findings_list="\n".join(lines)), persona)
 
 
 # ── Gemini runners ─────────────────────────────────────────────────────────────
 
-def _run_gemini_vision(image_bytes: bytes, checkpoints: list[dict], page_num: int, config: dict, workflow_name: str) -> list[dict]:
+def _run_gemini_vision(
+    image_bytes: bytes,
+    checkpoints: list[dict],
+    page_num: int,
+    config: dict,
+    workflow_name: str,
+    persona: str | None = None,
+) -> list[dict]:
     import google.generativeai as genai
     from PIL import Image
 
@@ -137,7 +148,7 @@ def _run_gemini_vision(image_bytes: bytes, checkpoints: list[dict], page_num: in
         ),
     )
     image = Image.open(BytesIO(image_bytes))
-    prompt = _build_vision_prompt(checkpoints, page_num, workflow_name)
+    prompt = _build_vision_prompt(checkpoints, page_num, workflow_name, persona=persona)
     response = model.generate_content([prompt, image])
     return parse_response(response.text)
 
@@ -185,9 +196,16 @@ def _run_gemini_document(pdf_bytes: bytes, prompt: str, config: dict) -> list[di
     return parse_response(response.text)
 
 
-# ── Anthropic runners ──────────────────────────────────────────────────────────
+# ── Anthropic runners (removed in Phase 2) ────────────────────────────────────
 
-def _run_anthropic_vision(image_bytes: bytes, checkpoints: list[dict], page_num: int, config: dict, workflow_name: str) -> list[dict]:
+def _run_anthropic_vision(
+    image_bytes: bytes,
+    checkpoints: list[dict],
+    page_num: int,
+    config: dict,
+    workflow_name: str,
+    persona: str | None = None,
+) -> list[dict]:
     import anthropic
     import base64
 
@@ -196,7 +214,7 @@ def _run_anthropic_vision(image_bytes: bytes, checkpoints: list[dict], page_num:
         raise RuntimeError(f"API key not found. Set '{config['api_key_env']}'.")
     client = anthropic.Anthropic(api_key=api_key)
     image_data = base64.standard_b64encode(image_bytes).decode("utf-8")
-    prompt = _build_vision_prompt(checkpoints, page_num, workflow_name)
+    prompt = _build_vision_prompt(checkpoints, page_num, workflow_name, persona=persona)
     message = client.messages.create(
         model=config["model"],
         max_tokens=config["max_tokens"],
@@ -256,12 +274,12 @@ def run_vision_check(
     page_num: int,
     workflow_name: str,
     custom_prompt: str | None = None,
+    persona: str | None = None,
 ) -> list[dict]:
     """First-pass vision check on a single page image. Returns findings list."""
     config = load_model_config()
     provider = config.get("provider", "gemini")
     if custom_prompt:
-        # Substitute page_num placeholder if present, then use as the full prompt
         resolved_prompt = custom_prompt.replace("{page_num}", str(page_num))
         if provider == "gemini":
             import google.generativeai as genai
@@ -295,22 +313,27 @@ def run_vision_check(
         else:
             findings = []
     elif provider == "gemini":
-        findings = _run_gemini_vision(image_bytes, checkpoints, page_num, config, workflow_name)
+        findings = _run_gemini_vision(image_bytes, checkpoints, page_num, config, workflow_name, persona=persona)
     elif provider == "anthropic":
-        findings = _run_anthropic_vision(image_bytes, checkpoints, page_num, config, workflow_name)
+        findings = _run_anthropic_vision(image_bytes, checkpoints, page_num, config, workflow_name, persona=persona)
     else:
         raise ValueError(f"Unsupported provider '{provider}'. Supported: gemini, anthropic")
     required = {"checkpoint_id", "quote", "location", "issue", "suggestion"}
     return [f for f in findings if isinstance(f, dict) and required.issubset(f.keys())]
 
 
-def run_vision_review(image_bytes: bytes, findings: list[dict], page_num: int) -> list[dict]:
+def run_vision_review(
+    image_bytes: bytes,
+    findings: list[dict],
+    page_num: int,
+    persona: str | None = None,
+) -> list[dict]:
     """Second-pass review: validates each finding from the first pass."""
     if not findings:
         return []
     config = load_model_config()
     provider = config.get("provider", "gemini")
-    prompt = _build_review_prompt(findings)
+    prompt = _build_review_prompt(findings, persona=persona)
     if provider == "gemini":
         reviews = _run_gemini_review(image_bytes, prompt, config)
     elif provider == "anthropic":
@@ -321,13 +344,18 @@ def run_vision_review(image_bytes: bytes, findings: list[dict], page_num: int) -
     return [r for r in reviews if isinstance(r, dict) and required.issubset(r.keys())]
 
 
-def run_document_check(pdf_bytes: bytes, checkpoints: list[dict], custom_prompt: str | None = None) -> list[dict]:
+def run_document_check(
+    pdf_bytes: bytes,
+    checkpoints: list[dict],
+    custom_prompt: str | None = None,
+    persona: str | None = None,
+) -> list[dict]:
     """Document-level check: sends the full PDF with document-scope checkpoints."""
     if not checkpoints and not custom_prompt:
         return []
     config = load_model_config()
     provider = config.get("provider", "gemini")
-    prompt = custom_prompt if custom_prompt else _build_document_prompt(checkpoints)
+    prompt = custom_prompt if custom_prompt else _build_document_prompt(checkpoints, persona=persona)
     if provider == "gemini":
         findings = _run_gemini_document(pdf_bytes, prompt, config)
     elif provider == "anthropic":
@@ -338,13 +366,17 @@ def run_document_check(pdf_bytes: bytes, checkpoints: list[dict], custom_prompt:
     return [f for f in findings if isinstance(f, dict) and required.issubset(f.keys())]
 
 
-def run_document_review(pdf_bytes: bytes, findings: list[dict]) -> list[dict]:
+def run_document_review(
+    pdf_bytes: bytes,
+    findings: list[dict],
+    persona: str | None = None,
+) -> list[dict]:
     """Second-pass review for document-level findings using the same PDF."""
     if not findings:
         return []
     config = load_model_config()
     provider = config.get("provider", "gemini")
-    prompt = _build_document_review_prompt(findings)
+    prompt = _build_document_review_prompt(findings, persona=persona)
     if provider == "gemini":
         reviews = _run_gemini_document(pdf_bytes, prompt, config)
     elif provider == "anthropic":

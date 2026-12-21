@@ -1,21 +1,11 @@
-"""Authentication routes: /login, /login/google, /auth/callback, /logout."""
+"""Authentication routes: /login/google, /auth/callback, /logout."""
 
 from fastapi import APIRouter
-from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.requests import Request
 
 import auth
-from utils import templates
 
 router = APIRouter()
-
-
-@router.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request):
-    user = auth.get_current_user(request)
-    if user:
-        return RedirectResponse(url="/")
-    return templates.TemplateResponse("login.html", {"request": request})
 
 
 @router.get("/login/google")

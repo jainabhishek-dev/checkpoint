@@ -297,12 +297,15 @@ def generate_structured(
         contents: list[Any] = [h.ref for h in pdfs]
         contents.append(prompt)
 
+        lvl_upper = cfg["thinking_level"].upper()
+        thinking_enum = getattr(types.ThinkingLevel, lvl_upper, lvl_upper) if hasattr(types, "ThinkingLevel") else lvl_upper
+
         config_kwargs: dict[str, Any] = {
             "response_mime_type": "application/json",
             "response_schema": schema_model,
             "max_output_tokens": 65536,
             "thinking_config": types.ThinkingConfig(
-                thinking_level=cfg["thinking_level"],
+                thinking_level=thinking_enum,
             ),
         }
         if pdfs:

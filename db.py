@@ -550,6 +550,21 @@ def delete_all_run_findings(run_id: str) -> None:
     resp.raise_for_status()
 
 
+def delete_run_findings_by_checkpoints(run_id: str, checkpoint_ids: list[str]) -> None:
+    """Delete findings belonging to a specific set of checkpoints for a run
+    (used before retrying a single category so earlier completed categories stay intact)."""
+    if not checkpoint_ids:
+        return
+    in_list = ",".join(checkpoint_ids)
+    resp = _client().delete(
+        f"{_base_url()}/run_findings",
+        headers=_headers(),
+        params={"run_id": f"eq.{run_id}", "checkpoint_id": f"in.({in_list})"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
 def delete_cic_comments(run_id: str) -> None:
     """Delete all CIC comment verdicts for a run (used before retrying)."""
     resp = _client().delete(

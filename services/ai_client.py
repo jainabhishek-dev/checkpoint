@@ -165,6 +165,49 @@ def delete_uploaded_pdf(handle: UploadedPDF | None) -> None:
         print(f"[ai_client] Non-fatal cleanup error for {handle.provider} file {handle.name}: {exc}")
 
 
+def create_pdf_cache(
+    pdf_handle: UploadedPDF,
+    settings: dict[str, Any],
+    ttl: str = "1800s",
+) -> str | None:
+    """Best-effort Gemini Explicit Context Cache for an uploaded full PDF.
+
+    When running multiple category passes (or Pass 2 double-check) against the
+    same PDF, caching avoids re-processing the PDF tokens on every call.
+    Returns the cache resource name on success, or None if not applicable
+    (OpenAI, small PDF below cache threshold, or unsupported model).
+    """
+    if pdf_handle.provider != "gemini":
+        return None
+    cfg = normalize_settings(settings)
+    model_id = get_model_spec(cfg["model_id"])["id"]
+    try:
+        from google.genai import types
+
+        client = _gemini_client()
+        cache = client.caches.create(
+            model=model_id,
+            config=types.CreateCachedContentConfig(
+                contents=[pdf_handle.ref],
+                ttl=ttl,
+            ),
+        )
+        return getattr(cache, "name", None)
+    except Exception as exc:
+        print(f"[ai_client] Gemini context cache skipped (will pass PDF handle directly): {exc}")
+        return None
+
+
+def delete_pdf_cache(cache_name: str | None) -> None:
+    """Best-effort cleanup of a Gemini Context Cache."""
+    if not cache_name:
+        return
+    try:
+        _gemini_client().caches.delete(name=cache_name)
+    except Exception as exc:
+        print(f"[ai_client] Non-fatal cache cleanup error for {cache_name}: {exc}")
+
+
 # ── OpenAI strict JSON schema normalization ───────────────────────────────────
 
 def _make_openai_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -281,9 +324,10 @@ def generate_structured(
     schema_model: Type[T],
     settings: dict[str, Any],
     pdf_handles: list[UploadedPDF] | None = None,
+    cached_content: str | None = None,
 ) -> T:
     """Call the user's selected Gemini or OpenAI model with optional uploaded PDFs
-    and return a validated Pydantic instance of `schema_model`."""
+    (or a Gemini context cache) and return a validated Pydantic instance of `schema_model`."""
     cfg = normalize_settings(settings)
     spec = get_model_spec(cfg["model_id"])
     provider = spec["provider"]
@@ -294,8 +338,8 @@ def generate_structured(
         from google.genai import types
 
         client = _gemini_client()
-        contents: list[Any] = [h.ref for h in pdfs]
-        contents.append(prompt)
+        # If a Gemini explicit context cache already holds the PDF(s), only pass the prompt in contents
+        contents: list[Any] = [prompt] if cached_content else ([h.ref for h in pdfs] + [prompt])
 
         lvl_upper = cfg["thinking_level"].upper()
         thinking_enum = getattr(types.ThinkingLevel, lvl_upper, lvl_upper) if hasattr(types, "ThinkingLevel") else lvl_upper
@@ -308,7 +352,9 @@ def generate_structured(
                 thinking_level=thinking_enum,
             ),
         }
-        if pdfs:
+        if cached_content:
+            config_kwargs["cached_content"] = cached_content
+        if pdfs or cached_content:
             detail_map = {
                 "low": types.MediaResolution.MEDIA_RESOLUTION_LOW,
                 "medium": types.MediaResolution.MEDIA_RESOLUTION_MEDIUM,

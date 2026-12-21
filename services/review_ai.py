@@ -1,7 +1,8 @@
 """Full-PDF AI functions for the Document Review workflow.
 
-Sends the entire PDF directly to Gemini or OpenAI (no page-by-page JPEG
-splitting) and returns strictly structured findings for tabular display.
+Sends the COMPLETE PDF directly to Gemini or OpenAI (no page-by-page JPEG
+splitting and no PDF slicing) and evaluates one selected checkpoint category
+at a time (covering both page-level and document-level checkpoints together).
 """
 
 from __future__ import annotations
@@ -43,13 +44,14 @@ class ReviewVerdictsResponse(BaseModel):
 # ── Prompt templates (no hardcoded org/persona — supplied per workflow) ───────
 
 _FULL_REVIEW_PROMPT_TEMPLATE = """\
-Review the ENTIRE attached PDF document against ONLY these checkpoints:
+Review the ENTIRE attached PDF document{category_clause} against ONLY these checkpoints:
 
 {rules}
 
 INSTRUCTIONS:
-- Examine every page of the PDF carefully (text, math, tables, diagrams, captions, and layout).
-- For each checkpoint, flag EVERY violation you find across the entire document.
+- Examine the entire PDF carefully from cover to cover (text, math, tables, diagrams, captions, structure, and cross-page consistency).
+- Evaluate EVERY checkpoint listed above (both page-specific and whole-document checks).
+- Flag EVERY violation you find across the complete document.
 - Use the exact checkpoint_id shown in brackets for each checkpoint.
 - Set page_num to the 1-based page number where the issue appears (or null if it applies across the whole document).
 - Set location to "Page <N>" (e.g. "Page 4") or "Document".
@@ -60,7 +62,7 @@ INSTRUCTIONS:
 """
 
 _DOUBLE_CHECK_PROMPT_TEMPLATE = """\
-A first-pass reviewer flagged the following potential errors in the attached PDF document. Examine the document carefully and independently verify EVERY finding.
+A first-pass reviewer flagged the following potential errors in the attached PDF document. Examine the complete document carefully and independently verify EVERY finding.
 
 Findings to verify:
 {findings_list}
@@ -77,13 +79,22 @@ def _with_persona(prompt: str, persona: str | None) -> str:
     return f"{cleaned}\n\n{prompt}" if cleaned else prompt
 
 
-def build_full_review_prompt(checkpoints: list[dict], persona: str | None = None) -> str:
-    """Build the unified Full-PDF review prompt from selected checkpoints + workflow persona."""
+def build_full_review_prompt(
+    checkpoints: list[dict],
+    persona: str | None = None,
+    category_name: str | None = None,
+) -> str:
+    """Build a focused Full-PDF review prompt for a single checkpoint category."""
     rules = "\n".join(
         f"{i + 1}. [{cp['id']}] ({cp.get('category', 'General')}) {cp['instructions'].strip()}"
         for i, cp in enumerate(checkpoints)
     )
-    body = _FULL_REVIEW_PROMPT_TEMPLATE.replace("{rules}", rules)
+    category_clause = f' for "{category_name}"' if category_name else ""
+    body = (
+        _FULL_REVIEW_PROMPT_TEMPLATE
+        .replace("{category_clause}", category_clause)
+        .replace("{rules}", rules)
+    )
     return _with_persona(body, persona)
 
 
@@ -105,33 +116,23 @@ def run_full_pdf_check(
     settings: dict[str, Any],
     custom_prompt: str | None = None,
     persona: str | None = None,
-    page_range: tuple[int, int, int] | None = None,
+    category_name: str | None = None,
+    cached_content: str | None = None,
 ) -> list[dict]:
-    """Run a full-PDF (or native multi-page PDF section) review pass and return finding dicts.
-
-    If `page_range` is (start_page, end_page, total_pages), instructs the model
-    to report real document page numbers in that range rather than 1..chunk_len.
-    """
+    """Run a complete Full-PDF review pass for one checkpoint category."""
     if not checkpoints and not custom_prompt:
         return []
     prompt = (
         custom_prompt.strip()
         if (custom_prompt and custom_prompt.strip())
-        else build_full_review_prompt(checkpoints, persona=persona)
+        else build_full_review_prompt(checkpoints, persona=persona, category_name=category_name)
     )
-    if page_range:
-        start_pg, end_pg, total_pg = page_range
-        prompt = (
-            f"PAGE RANGE CONTEXT: This attached PDF is a section containing pages {start_pg} to {end_pg} "
-            f"of a {total_pg}-page document (where page 1 of this attachment corresponds to page {start_pg} "
-            f"of the full document). Always report the REAL document page number ({start_pg}–{end_pg}) "
-            f"in both `page_num` and `location`.\n\n{prompt}"
-        )
     result = generate_structured(
         prompt=prompt,
         schema_model=ReviewFindingsResponse,
         settings=settings,
         pdf_handles=[pdf_handle],
+        cached_content=cached_content,
     )
     return [item.model_dump() for item in result.findings]
 
@@ -141,8 +142,9 @@ def run_full_pdf_double_check(
     findings: list[dict],
     settings: dict[str, Any],
     persona: str | None = None,
+    cached_content: str | None = None,
 ) -> list[dict]:
-    """Optional Pass 2 verification against the same uploaded PDF handle."""
+    """Optional Pass 2 verification against the same complete uploaded PDF."""
     if not findings:
         return []
     prompt = build_double_check_prompt(findings, persona=persona)
@@ -151,5 +153,6 @@ def run_full_pdf_double_check(
         schema_model=ReviewVerdictsResponse,
         settings=settings,
         pdf_handles=[pdf_handle],
+        cached_content=cached_content,
     )
     return [item.model_dump() for item in result.reviews]

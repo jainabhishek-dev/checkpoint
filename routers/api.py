@@ -24,7 +24,12 @@ from services.cic_run_engine import create_cic_run
 from services.drive_service import extract_file_id, post_selected_comments
 from services.model_catalog import MODELS, normalize_settings, provider_status
 from services.review_ai import build_full_review_prompt
-from services.review_run_engine import create_run, get_user_ai_settings, resume_run
+from services.review_run_engine import (
+    create_run,
+    get_user_ai_settings,
+    group_selected_by_category,
+    resume_run,
+)
 from services.workflow_gen import generate_workflow_content
 from utils import (
     cascade_delete_workflow,
@@ -144,23 +149,36 @@ async def get_checkpoints(request: Request, workflow_id: str = ""):
 
 @router.post("/preview-prompt")
 async def api_preview_prompt(request: Request, body: dict = Body(...)):
-    """Build and return the unified Full-PDF review prompt for selected checkpoints."""
+    """Build and return per-category Full-PDF review prompts for ONLY selected categories."""
     _require_user(request)
     checkpoint_ids: list[str] = body.get("checkpoint_ids") or []
     workflow_id = (body.get("workflow_id") or "").strip()
     wf = next((w for w in state.WORKFLOWS if w["id"] == workflow_id), {})
+    wf_persona = wf.get("persona") or None
     checkpoints = [state.CHECKPOINT_MAP[cid] for cid in checkpoint_ids if cid in state.CHECKPOINT_MAP]
-    prompt = build_full_review_prompt(checkpoints, persona=wf.get("persona") or None) if checkpoints else ""
+    grouped = group_selected_by_category(checkpoints)
+
+    categories: list[str] = []
+    category_prompts: dict[str, str] = {}
+    for cat_name, cps in grouped:
+        categories.append(cat_name)
+        category_prompts[cat_name] = build_full_review_prompt(
+            cps, persona=wf_persona, category_name=cat_name
+        )
+
+    first_prompt = category_prompts[categories[0]] if categories else ""
     return {
-        "prompt": prompt,
-        "page_prompt": prompt,
+        "categories": categories,
+        "category_prompts": category_prompts,
+        "prompt": first_prompt,
+        "page_prompt": first_prompt,
         "doc_prompt": "",
     }
 
 
 @router.post("/check")
 async def api_run_check(request: Request, body: dict = Body(...)):
-    """Validate input, create and launch a background Full-PDF review run."""
+    """Validate input, create and launch a background Category-by-Category Full-PDF review run."""
     user = _require_user(request)
     token = _require_token(request)
 
@@ -168,6 +186,7 @@ async def api_run_check(request: Request, body: dict = Body(...)):
     workflow_id = (body.get("workflow_id") or "").strip()
     checkpoint_ids: list[str] = body.get("checkpoint_ids") or []
     custom_prompt: str | None = body.get("custom_prompt") or body.get("custom_page_prompt") or None
+    category_prompts: dict[str, str] | None = body.get("category_prompts") or None
 
     if not workflow_id or workflow_id not in [w["id"] for w in state.WORKFLOWS]:
         raise HTTPException(status_code=400, detail="Please select a valid workflow.")
@@ -189,6 +208,7 @@ async def api_run_check(request: Request, body: dict = Body(...)):
             workflow=workflow,
             selected_checkpoints=selected_checkpoints,
             custom_prompt=custom_prompt,
+            category_prompts=category_prompts,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -201,10 +221,10 @@ async def api_run_check(request: Request, body: dict = Body(...)):
 
 @router.post("/retry-check/{job_id}")
 async def api_retry_check(request: Request, job_id: str):
-    _require_user(request)
+    user = _require_user(request)
     token = _require_token(request)
     try:
-        return await resume_run(job_id, token)
+        return await resume_run(job_id, token, user_email=user["email"])
     except LookupError:
         raise HTTPException(status_code=404, detail="Job not found")
     except ValueError as exc:

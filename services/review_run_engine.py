@@ -39,7 +39,7 @@ def get_user_ai_settings(email: str) -> dict:
     try:
         raw = db.fetch_user_settings(email)
     except Exception as exc:
-        print(f"[settings] Could not read user_settings for {email}: {exc}")
+        print(f"[settings] Could not read checkpoint_user_settings for {email}: {exc}")
         raw = None
     return normalize_settings(raw)
 

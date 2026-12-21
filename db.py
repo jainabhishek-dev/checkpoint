@@ -577,7 +577,7 @@ def delete_ak_question_results(run_id: str) -> None:
 def fetch_user_settings(email: str) -> dict | None:
     """Fetch per-user AI model settings from Supabase, or None if not saved yet."""
     resp = _client().get(
-        f"{_base_url()}/user_settings",
+        f"{_base_url()}/checkpoint_user_settings",
         headers=_headers(),
         params={"email": f"eq.{email.strip().lower()}", "limit": "1"},
         timeout=10,
@@ -591,7 +591,7 @@ def upsert_user_settings(row: dict) -> dict:
     """Insert or update per-user AI model settings in Supabase."""
     headers = {**_headers(), "Prefer": "resolution=merge-duplicates,return=representation"}
     resp = _client().post(
-        f"{_base_url()}/user_settings",
+        f"{_base_url()}/checkpoint_user_settings",
         headers=headers,
         params={"on_conflict": "email"},
         json=row,

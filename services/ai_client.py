@@ -209,17 +209,69 @@ def _strip_fences(raw: str) -> str:
     return text.strip()
 
 
+def _extract_complete_objects(text: str) -> list[dict]:
+    """Recover complete JSON objects if a very dense response was truncated near max_output_tokens."""
+    objects: list[dict] = []
+    depth = 0
+    start = -1
+    in_string = False
+    escape_next = False
+    for i, ch in enumerate(text):
+        if escape_next:
+            escape_next = False
+            continue
+        if ch == "\\" and in_string:
+            escape_next = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and start != -1:
+                try:
+                    obj = json.loads(text[start : i + 1])
+                    if isinstance(obj, dict):
+                        objects.append(obj)
+                except json.JSONDecodeError:
+                    pass
+                start = -1
+    return objects
+
+
 def _parse_pydantic(raw_text: str, schema_model: Type[T]) -> T:
     cleaned = _strip_fences(raw_text)
+    if not cleaned:
+        raise ValueError("AI returned an empty response.")
     try:
         return schema_model.model_validate_json(cleaned)
-    except Exception:
-        # Try locating outermost JSON object
+    except Exception as first_err:
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start != -1 and end > start:
-            return schema_model.model_validate_json(cleaned[start : end + 1])
-        raise
+            try:
+                return schema_model.model_validate_json(cleaned[start : end + 1])
+            except Exception:
+                pass
+        # Truncated JSON recovery for single-list wrapper schemas (e.g. {"findings": [...]})
+        fields = list(getattr(schema_model, "model_fields", {}).keys())
+        if len(fields) == 1:
+            field_name = fields[0]
+            arr_pos = cleaned.find("[")
+            if arr_pos != -1:
+                recovered = _extract_complete_objects(cleaned[arr_pos:])
+                if recovered:
+                    try:
+                        return schema_model.model_validate({field_name: recovered})
+                    except Exception:
+                        pass
+        raise first_err
 
 
 # ── Unified structured generation ─────────────────────────────────────────────
@@ -248,35 +300,45 @@ def generate_structured(
         config_kwargs: dict[str, Any] = {
             "response_mime_type": "application/json",
             "response_schema": schema_model,
+            "max_output_tokens": 65536,
             "thinking_config": types.ThinkingConfig(
                 thinking_level=cfg["thinking_level"],
             ),
         }
         if pdfs:
             detail_map = {
-                "low": "media_resolution_low",
-                "medium": "media_resolution_medium",
-                "high": "media_resolution_high",
+                "low": types.MediaResolution.MEDIA_RESOLUTION_LOW,
+                "medium": types.MediaResolution.MEDIA_RESOLUTION_MEDIUM,
+                "high": types.MediaResolution.MEDIA_RESOLUTION_HIGH,
             }
             res = detail_map.get(cfg["pdf_detail"])
-            if res:
+            if res is not None:
                 config_kwargs["media_resolution"] = res
 
         gen_config = types.GenerateContentConfig(**config_kwargs)
 
         def _call_gemini():
-            return client.models.generate_content(
+            resp = client.models.generate_content(
                 model=model_id,
                 contents=contents,
                 config=gen_config,
             )
+            parsed = getattr(resp, "parsed", None)
+            if isinstance(parsed, schema_model):
+                return parsed
+            raw_text = (getattr(resp, "text", None) or "").strip()
+            if not raw_text:
+                cand = (getattr(resp, "candidates", None) or [None])[0]
+                finish_reason = getattr(cand, "finish_reason", None)
+                usage = getattr(resp, "usage_metadata", None)
+                print(f"[ai_client] Empty Gemini response: model={model_id} finish_reason={finish_reason} usage={usage}")
+                raise RuntimeError(
+                    f"Gemini ({model_id}) returned an empty response (finish_reason={finish_reason}). "
+                    "Try a lower thinking level (e.g. medium/high instead of xhigh) or retry."
+                )
+            return _parse_pydantic(raw_text, schema_model)
 
-        response = _with_retry(_call_gemini)
-        parsed = getattr(response, "parsed", None)
-        if isinstance(parsed, schema_model):
-            return parsed
-        raw_text = getattr(response, "text", None) or ""
-        return _parse_pydantic(raw_text, schema_model)
+        return _with_retry(_call_gemini)
 
     if provider == "openai":
         client = _openai_client()
@@ -305,15 +367,23 @@ def generate_structured(
             text_config["verbosity"] = cfg["verbosity"]
 
         def _call_openai():
-            return client.responses.create(
+            resp = client.responses.create(
                 model=model_id,
+                max_output_tokens=32768,
                 reasoning={"effort": cfg["thinking_level"]},
                 text=text_config,
                 input=[{"role": "user", "content": input_content}],
             )
+            raw_text = (getattr(resp, "output_text", None) or "").strip()
+            if not raw_text:
+                status = getattr(resp, "status", None)
+                incomplete = getattr(resp, "incomplete_details", None)
+                print(f"[ai_client] Empty OpenAI response: model={model_id} status={status} incomplete={incomplete}")
+                raise RuntimeError(
+                    f"OpenAI ({model_id}) returned an empty response (status={status}, details={incomplete})."
+                )
+            return _parse_pydantic(raw_text, schema_model)
 
-        response = _with_retry(_call_openai)
-        raw_text = getattr(response, "output_text", None) or ""
-        return _parse_pydantic(raw_text, schema_model)
+        return _with_retry(_call_openai)
 
     raise ValueError(f"Unsupported provider: {provider}")

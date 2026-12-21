@@ -29,6 +29,21 @@ from services.review_ai import (
 )
 
 MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024
+# PDFs up to this many pages are sent in 1 single call; larger books (e.g. 300-page
+# textbooks) are automatically sliced into native multi-page PDF sections (zero
+# JPEG rendering) so findings stream progressively, thinking never hits MAX_TOKENS,
+# and long books are resumable section-by-section.
+PDF_CHUNK_PAGES = 25
+
+
+def _slice_pdf_section(pdf_doc: fitz.Document, start_page: int, end_page: int) -> bytes:
+    """Create an in-memory native PDF containing 1-based pages [start_page..end_page]."""
+    out = fitz.open()
+    try:
+        out.insert_pdf(pdf_doc, from_page=start_page - 1, to_page=end_page - 1)
+        return out.tobytes()
+    finally:
+        out.close()
 
 
 def _now_iso() -> str:
@@ -186,9 +201,15 @@ def _finding_row(run_id: str, f: dict) -> dict:
 
 
 async def process_run(job_id: str, token: dict) -> None:
-    """Process a full-PDF review run in the background, saving results to Supabase."""
+    """Process (or resume) a full-PDF review run in the background.
+
+    For PDFs <= 25 pages: sends the entire PDF in 1 call.
+    For larger books (> 25 pages): slices into native 25-page PDF sections (no
+    JPEG rendering), persisting findings & progress after each section so table
+    rows stream live within ~20-30 seconds and large books never hit output limits.
+    """
     loop = asyncio.get_running_loop()
-    pdf_handle: UploadedPDF | None = None
+    pdf_doc: fitz.Document | None = None
     try:
         run = await loop.run_in_executor(None, partial(db.fetch_run, job_id))
         if not run:
@@ -202,9 +223,6 @@ async def process_run(job_id: str, token: dict) -> None:
         wf_obj = next((w for w in state.WORKFLOWS if w["id"] == run.get("workflow_id")), {})
         wf_persona = wf_obj.get("persona") or None
 
-        # Clear any partial findings if this is a retry
-        await loop.run_in_executor(None, partial(db.delete_all_run_findings, job_id))
-
         # Step 1: Download full PDF from Drive once
         _set_stage(job_id, "Downloading PDF from Google Drive…")
         await loop.run_in_executor(None, partial(db.update_run, job_id, {
@@ -214,14 +232,11 @@ async def process_run(job_id: str, token: dict) -> None:
         file_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, run["drive_url"]))
         pdf_bytes = file_data["pdf_bytes"]
 
-        # Read page count only (zero JPEG rendering)
         pdf_doc = fitz.open(stream=BytesIO(pdf_bytes), filetype="pdf")
         total_pages = len(pdf_doc)
-        pdf_doc.close()
 
         await loop.run_in_executor(None, partial(db.update_run, job_id, {
             "total_pages": total_pages,
-            "current_stage": "Uploading full PDF to AI…",
             "updated_at": _now_iso(),
         }))
         state.publish(job_id, "start", {
@@ -231,69 +246,133 @@ async def process_run(job_id: str, token: dict) -> None:
             "model_settings": settings,
         })
 
-        # Step 2: Upload full PDF once to Gemini / OpenAI Files API
-        _set_stage(job_id, "Uploading full PDF to AI…")
-        pdf_handle = await loop.run_in_executor(
-            None, partial(upload_pdf, pdf_bytes, settings, f"{run.get('document_name') or 'document'}.pdf")
-        )
-        del pdf_bytes  # Free memory immediately after upload
+        # Determine sections: 1 single full-PDF call if <= PDF_CHUNK_PAGES, else 25-page native PDF sections
+        resume_from = (run.get("last_successful_page") or 0) + 1
+        if resume_from == 1:
+            await loop.run_in_executor(None, partial(db.delete_all_run_findings, job_id))
 
-        # Step 3: Full-PDF review pass
-        _set_stage(job_id, "Reviewing full PDF document…")
-        await loop.run_in_executor(None, partial(db.update_run, job_id, {
-            "current_stage": "Reviewing full PDF document…",
-            "updated_at": _now_iso(),
-        }))
+        if total_pages <= PDF_CHUNK_PAGES:
+            sections = [(1, total_pages, True)]  # (start, end, is_single_full_pdf)
+        else:
+            sections = []
+            p = resume_from
+            while p <= total_pages:
+                end_p = min(p + PDF_CHUNK_PAGES - 1, total_pages)
+                sections.append((p, end_p, False))
+                p = end_p + 1
 
-        raw_findings = await loop.run_in_executor(
-            None,
-            partial(
-                run_full_pdf_check,
-                pdf_handle,
-                selected_checkpoints,
-                settings,
-                run.get("page_prompt") or None,
-                wf_persona,
-            ),
-        )
+        for idx, (start_pg, end_pg, is_single) in enumerate(sections, 1):
+            section_handle: UploadedPDF | None = None
+            try:
+                if is_single:
+                    section_bytes = pdf_bytes
+                    del pdf_bytes
+                    pdf_bytes = b""
+                    upload_stage = "Uploading full PDF to AI…"
+                    review_stage = "Reviewing full PDF document…"
+                    page_range = None
+                else:
+                    section_bytes = _slice_pdf_section(pdf_doc, start_pg, end_pg)
+                    upload_stage = f"Uploading pages {start_pg}–{end_pg} of {total_pages} (section {idx}/{len(sections)})…"
+                    review_stage = f"Reviewing pages {start_pg}–{end_pg} of {total_pages} (section {idx}/{len(sections)})…"
+                    page_range = (start_pg, end_pg, total_pages)
 
-        # Sort findings by page_num ascending (None/document-wide last)
-        raw_findings.sort(key=lambda f: (f.get("page_num") is None, f.get("page_num") or 999999))
+                _set_stage(job_id, upload_stage)
+                await loop.run_in_executor(None, partial(db.update_run, job_id, {
+                    "current_stage": upload_stage,
+                    "updated_at": _now_iso(),
+                }))
+                section_name = (
+                    f"{run.get('document_name') or 'document'}.pdf"
+                    if is_single
+                    else f"{run.get('document_name') or 'document'}_p{start_pg}-{end_pg}.pdf"
+                )
+                section_handle = await loop.run_in_executor(
+                    None, partial(upload_pdf, section_bytes, settings, section_name)
+                )
+                del section_bytes
 
-        inserted_findings: list[dict] = []
-        if raw_findings:
-            rows = [_finding_row(job_id, f) for f in raw_findings]
-            inserted_findings = await loop.run_in_executor(None, partial(db.insert_run_findings, rows))
+                _set_stage(job_id, review_stage)
+                await loop.run_in_executor(None, partial(db.update_run, job_id, {
+                    "current_stage": review_stage,
+                    "updated_at": _now_iso(),
+                }))
 
-        state.publish(job_id, "findings", {"findings": inserted_findings})
+                raw_findings = await loop.run_in_executor(
+                    None,
+                    partial(
+                        run_full_pdf_check,
+                        section_handle,
+                        selected_checkpoints,
+                        settings,
+                        run.get("page_prompt") or None,
+                        wf_persona,
+                        page_range,
+                    ),
+                )
 
-        # Step 4: Optional Pass 2 Double-Check (reuses the same uploaded PDF handle)
-        if inserted_findings and settings.get("enable_double_check", True):
-            _set_stage(job_id, f"Double-checking {len(inserted_findings)} findings (Pass 2)…")
-            await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                "current_stage": f"Double-checking {len(inserted_findings)} findings (Pass 2)…",
-                "updated_at": _now_iso(),
-            }))
-            reviews = await loop.run_in_executor(
-                None,
-                partial(run_full_pdf_double_check, pdf_handle, inserted_findings, settings, wf_persona),
-            )
-            review_map = {r["finding_id"]: r for r in reviews}
-            for f in inserted_findings:
-                rev = review_map.get(f["id"])
-                if rev:
-                    f["review_status"] = rev["verdict"]
-                    f["review_comment"] = rev["reason"]
-                    await loop.run_in_executor(
-                        None,
-                        partial(db.update_finding_review, str(f["id"]), rev["verdict"], rev["reason"]),
+                # Normalize page_num if the model returned 1-based local chunk numbers
+                if not is_single and start_pg > 1:
+                    for f in raw_findings:
+                        pn = f.get("page_num")
+                        if isinstance(pn, int) and 1 <= pn <= (end_pg - start_pg + 1) and pn < start_pg:
+                            f["page_num"] = start_pg + pn - 1
+                            f["location"] = f"Page {f['page_num']}"
+
+                raw_findings.sort(key=lambda f: (f.get("page_num") is None, f.get("page_num") or 999999))
+
+                inserted_section: list[dict] = []
+                if raw_findings:
+                    rows = [_finding_row(job_id, f) for f in raw_findings]
+                    inserted_section = await loop.run_in_executor(None, partial(db.insert_run_findings, rows))
+                    state.publish(job_id, "findings", {"findings": inserted_section})
+
+                # Optional Pass 2 Double-Check on this section using the same uploaded handle
+                if inserted_section and settings.get("enable_double_check", True):
+                    dc_stage = (
+                        f"Double-checking {len(inserted_section)} findings (Pass 2)…"
+                        if is_single
+                        else f"Double-checking {len(inserted_section)} findings on pages {start_pg}–{end_pg}…"
                     )
-            state.publish(job_id, "reviews", {"reviews": reviews})
+                    _set_stage(job_id, dc_stage)
+                    await loop.run_in_executor(None, partial(db.update_run, job_id, {
+                        "current_stage": dc_stage,
+                        "updated_at": _now_iso(),
+                    }))
+                    reviews = await loop.run_in_executor(
+                        None,
+                        partial(run_full_pdf_double_check, section_handle, inserted_section, settings, wf_persona),
+                    )
+                    review_map = {r["finding_id"]: r for r in reviews}
+                    for f in inserted_section:
+                        rev = review_map.get(f["id"])
+                        if rev:
+                            f["review_status"] = rev["verdict"]
+                            f["review_comment"] = rev["reason"]
+                            await loop.run_in_executor(
+                                None,
+                                partial(db.update_finding_review, str(f["id"]), rev["verdict"], rev["reason"]),
+                            )
+                    state.publish(job_id, "reviews", {"reviews": reviews})
+
+                # Update progress in Supabase after each section so large books are resumable
+                all_so_far = await loop.run_in_executor(None, partial(db.fetch_run_findings, job_id))
+                await loop.run_in_executor(None, partial(db.update_run, job_id, {
+                    "last_successful_page": end_pg,
+                    "total_findings": len(all_so_far),
+                    "valid_findings": sum(1 for f in all_so_far if f.get("review_status") == "valid"),
+                    "invalid_findings": sum(1 for f in all_so_far if f.get("review_status") == "invalid"),
+                    "updated_at": _now_iso(),
+                }))
+            finally:
+                if section_handle is not None:
+                    await loop.run_in_executor(None, partial(delete_uploaded_pdf, section_handle))
 
         # Step 5: Mark completed
-        total_findings = len(inserted_findings)
-        valid = sum(1 for f in inserted_findings if f.get("review_status") == "valid")
-        invalid = sum(1 for f in inserted_findings if f.get("review_status") == "invalid")
+        all_findings = await loop.run_in_executor(None, partial(db.fetch_run_findings, job_id))
+        total_findings = len(all_findings)
+        valid = sum(1 for f in all_findings if f.get("review_status") == "valid")
+        invalid = sum(1 for f in all_findings if f.get("review_status") == "invalid")
         await loop.run_in_executor(None, partial(db.update_run, job_id, {
             "status": "completed",
             "last_successful_page": total_pages,
@@ -335,7 +414,7 @@ async def process_run(job_id: str, token: dict) -> None:
             pass
         state.publish(job_id, "error", {"message": str(exc)})
     finally:
-        if pdf_handle is not None:
-            await loop.run_in_executor(None, partial(delete_uploaded_pdf, pdf_handle))
+        if pdf_doc is not None:
+            pdf_doc.close()
         state._ACTIVE_JOBS.discard(job_id)
         state._RUN_TASKS.pop(job_id, None)

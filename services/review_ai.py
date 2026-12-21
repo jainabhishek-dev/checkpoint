@@ -105,11 +105,28 @@ def run_full_pdf_check(
     settings: dict[str, Any],
     custom_prompt: str | None = None,
     persona: str | None = None,
+    page_range: tuple[int, int, int] | None = None,
 ) -> list[dict]:
-    """Run a single full-PDF review pass and return finding dicts."""
+    """Run a full-PDF (or native multi-page PDF section) review pass and return finding dicts.
+
+    If `page_range` is (start_page, end_page, total_pages), instructs the model
+    to report real document page numbers in that range rather than 1..chunk_len.
+    """
     if not checkpoints and not custom_prompt:
         return []
-    prompt = custom_prompt.strip() if (custom_prompt and custom_prompt.strip()) else build_full_review_prompt(checkpoints, persona=persona)
+    prompt = (
+        custom_prompt.strip()
+        if (custom_prompt and custom_prompt.strip())
+        else build_full_review_prompt(checkpoints, persona=persona)
+    )
+    if page_range:
+        start_pg, end_pg, total_pg = page_range
+        prompt = (
+            f"PAGE RANGE CONTEXT: This attached PDF is a section containing pages {start_pg} to {end_pg} "
+            f"of a {total_pg}-page document (where page 1 of this attachment corresponds to page {start_pg} "
+            f"of the full document). Always report the REAL document page number ({start_pg}–{end_pg}) "
+            f"in both `page_num` and `location`.\n\n{prompt}"
+        )
     result = generate_structured(
         prompt=prompt,
         schema_model=ReviewFindingsResponse,

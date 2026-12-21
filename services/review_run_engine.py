@@ -1,42 +1,33 @@
-"""Review-run processing engine.
+"""Full-PDF background engine for the Document Review workflow.
 
-Runs are created and resumed here, and processed by a background asyncio task
-that is independent of any SSE connection — closing the browser tab that
-started a run does not stop it, and a redeploy or crash only pauses it (the
-run is resumable from Supabase, not from anything on local disk).
-
-All progress (status, last_successful_page, findings, page images) is written
-to Supabase as it happens, not batched up for a single write at the end. That
-is what makes both "resume from where it stopped" and "show up in History
-while still running or after dying mid-way" possible.
+Runs execute as independent asyncio tasks on the backend — closing the browser
+window never stops a run. The full PDF is downloaded once, uploaded once to
+the user's chosen AI provider (Gemini or OpenAI), reviewed in one structured
+full-document pass (plus optional Pass 2 double-check), and saved directly to
+Supabase as tabular findings (no page-by-page JPEG splitting or Drive uploads).
 """
 
 from __future__ import annotations
 
 import asyncio
-import os
-import uuid
 from datetime import datetime, timezone
 from functools import partial
 from io import BytesIO
+import uuid
 
 import fitz
 
 import db
 import state
-from services.drive_service import (
-    get_file_metadata, get_file_as_pdf, create_drive_subfolder, upload_jpeg_to_drive,
-)
+from services.ai_client import UploadedPDF, delete_uploaded_pdf, upload_pdf
+from services.drive_service import get_file_as_pdf, get_file_metadata
+from services.model_catalog import normalize_settings
 from services.review_ai import (
-    run_vision_check, run_vision_review, run_document_check, run_document_review,
-    _build_vision_prompt, _build_document_prompt,
+    build_full_review_prompt,
+    run_full_pdf_check,
+    run_full_pdf_double_check,
 )
 
-# Files over this size aren't accepted for automatic processing — downloading
-# and parsing something this large risks exhausting the backend's memory and
-# crashing the whole process (which takes every other in-progress run down
-# with it, not just this one). Only enforceable for actual PDF uploads; see
-# get_file_metadata for why Google Docs/Slides can't be checked this way.
 MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024
 
 
@@ -44,7 +35,19 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-# ── Run creation / resume ───────────────────────────────────────────────────
+def get_user_ai_settings(email: str) -> dict:
+    try:
+        raw = db.fetch_user_settings(email)
+    except Exception as exc:
+        print(f"[settings] Could not read user_settings for {email}: {exc}")
+        raw = None
+    return normalize_settings(raw)
+
+
+def _set_stage(job_id: str, stage: str) -> None:
+    state.set_task_stage(job_id, stage)
+    state.publish(job_id, "stage", {"stage": stage})
+
 
 async def create_run(
     token: dict,
@@ -52,15 +55,9 @@ async def create_run(
     drive_url: str,
     workflow: dict,
     selected_checkpoints: list[dict],
-    custom_page_prompt: str | None = None,
-    custom_doc_prompt: str | None = None,
+    custom_prompt: str | None = None,
 ) -> dict:
-    """Fetch the Drive file, build prompts, insert the run row (status=processing),
-    and start background processing. Returns {"job_id", "title"}.
-
-    Raises ValueError for a bad/unreadable Drive link — callers translate that
-    into their own error response (HTML template error vs. HTTPException).
-    """
+    """Validate Drive metadata, insert the run row, and launch background processing."""
     loop = asyncio.get_running_loop()
     file_data = await loop.run_in_executor(None, partial(get_file_metadata, token, drive_url))
 
@@ -68,22 +65,16 @@ async def create_run(
     if size_bytes is not None and size_bytes > MAX_FILE_SIZE_BYTES:
         size_mb = size_bytes / (1024 * 1024)
         raise ValueError(
-            f"'{file_data['title']}' is {size_mb:.0f} MB, which is over the 100 MB limit for "
-            "automatic processing. Please split it into smaller sections and run each separately."
+            f"'{file_data['title']}' is {size_mb:.0f} MB, which exceeds the 100 MB limit. "
+            "Please split it into smaller sections and run each separately."
         )
 
-    page_cps = [cp for cp in selected_checkpoints if cp.get("scope") != "document"]
-    doc_cps = [cp for cp in selected_checkpoints if cp.get("scope") == "document"]
+    settings = await loop.run_in_executor(None, partial(get_user_ai_settings, checked_by))
     wf_persona = workflow.get("persona") or None
-    page_prompt = custom_page_prompt or (
-        _build_vision_prompt(page_cps, "{page_num}", workflow.get("name", ""), persona=wf_persona)
-        if page_cps else ""
-    )
-    doc_prompt = custom_doc_prompt or (
-        _build_document_prompt(doc_cps, persona=wf_persona) if doc_cps else ""
-    )
+    prompt_text = (custom_prompt or "").strip() or build_full_review_prompt(selected_checkpoints, persona=wf_persona)
 
     job_id = uuid.uuid4().hex
+    now = _now_iso()
     run_row = {
         "id": job_id,
         "workflow_id": workflow.get("id", ""),
@@ -98,31 +89,31 @@ async def create_run(
         "total_findings": 0,
         "valid_findings": 0,
         "invalid_findings": 0,
-        "page_prompt": page_prompt,
-        "doc_prompt": doc_prompt or None,
+        "page_prompt": prompt_text,
+        "doc_prompt": None,
         "status": "processing",
         "last_successful_page": None,
         "doc_check_done": False,
         "error_message": None,
-        "updated_at": _now_iso(),
+        "model_id": settings["model_id"],
+        "model_settings": settings,
+        "current_stage": "Queued",
+        "updated_at": now,
     }
     await loop.run_in_executor(None, partial(db.insert_run, run_row))
-    start_run_task(job_id, token)
-    return {"job_id": job_id, "title": file_data["title"]}
+    start_run_task(
+        job_id,
+        token,
+        document_name=file_data["title"],
+        workflow_name=workflow.get("name", ""),
+        checked_by=checked_by,
+        model_id=settings["model_id"],
+    )
+    return {"job_id": job_id, "title": file_data["title"], "model_id": settings["model_id"]}
 
 
 async def resume_run(job_id: str, token: dict) -> dict:
-    """Restart background processing for a run from its last saved page.
-
-    Safe to call even if the run is stuck in status="processing" because the
-    process that was running it died (server restart/crash) — that state is
-    only trustworthy while `job_id` is also in state._ACTIVE_JOBS (this
-    process's live-task registry); if it isn't, there is nothing actually
-    running and it's safe (and necessary) to start a fresh task.
-
-    Raises LookupError if the run doesn't exist, ValueError if it already
-    completed (nothing to resume).
-    """
+    """Restart a failed, cancelled, or stalled full-PDF review run cleanly."""
     loop = asyncio.get_running_loop()
     run = await loop.run_in_executor(None, partial(db.fetch_run, job_id))
     if not run:
@@ -130,293 +121,221 @@ async def resume_run(job_id: str, token: dict) -> dict:
     if run.get("status") == "completed":
         raise ValueError("Run already completed")
 
-    retry_from = (run.get("last_successful_page") or 0) + 1
     if job_id not in state._ACTIVE_JOBS:
-        start_run_task(job_id, token)
-    return {"job_id": job_id, "retry_from": retry_from}
+        await loop.run_in_executor(None, partial(db.update_run, job_id, {
+            "status": "processing",
+            "error_message": None,
+            "current_stage": "Restarting…",
+            "updated_at": _now_iso(),
+        }))
+        start_run_task(
+            job_id,
+            token,
+            document_name=run.get("document_name") or "Untitled",
+            workflow_name=run.get("workflow_name") or "",
+            checked_by=run.get("checked_by") or "",
+            model_id=run.get("model_id") or "",
+        )
+    return {"job_id": job_id}
 
 
-def start_run_task(job_id: str, token: dict) -> None:
+def start_run_task(
+    job_id: str,
+    token: dict,
+    *,
+    document_name: str,
+    workflow_name: str,
+    checked_by: str,
+    model_id: str,
+) -> None:
     if job_id in state._ACTIVE_JOBS:
         return
     state._ACTIVE_JOBS.add(job_id)
     task = asyncio.create_task(process_run(job_id, token))
-    state._RUN_TASKS[job_id] = task
+    state.register_task(
+        job_id,
+        task,
+        job_type="review",
+        document_name=document_name,
+        workflow_name=workflow_name,
+        checked_by=checked_by,
+        started_at=_now_iso(),
+        model_id=model_id,
+        current_stage="Queued",
+    )
 
-
-# ── Findings persistence ─────────────────────────────────────────────────────
 
 def _finding_row(run_id: str, f: dict) -> dict:
+    page_num = f.get("page_num")
+    if isinstance(page_num, str) and page_num.isdigit():
+        page_num = int(page_num)
+    elif not isinstance(page_num, int) or page_num <= 0:
+        page_num = None
+    location = (f.get("location") or "").strip() or (f"Page {page_num}" if page_num else "Document")
     return {
         "run_id": run_id,
-        "page_num": f.get("page_num"),
+        "page_num": page_num,
         "checkpoint_id": f.get("checkpoint_id"),
-        "quote": f.get("quote"),
-        "location": f.get("location"),
-        "issue": f.get("issue"),
-        "suggestion": f.get("suggestion"),
+        "quote": f.get("quote") or "",
+        "location": location,
+        "issue": f.get("issue") or "",
+        "suggestion": f.get("suggestion") or "",
         "review_status": None,
         "review_comment": None,
     }
 
 
-async def _insert_findings(
-    loop, job_id: str, page_num: int | None, findings: list[dict], is_document: bool,
-) -> list[dict]:
-    """Insert findings and annotate them with their real Supabase id — done as
-    its own step (published to viewers before the review pass) so the live UI
-    still shows the original "flagged, pending review" -> "valid/invalid" flow
-    instead of findings only ever appearing already-reviewed."""
-    if not findings:
-        return []
-    for f in findings:
-        f["page_num"] = page_num
-        if not f.get("location"):
-            f["location"] = "Document" if is_document else f"Page {page_num}"
-    rows = [_finding_row(job_id, f) for f in findings]
-    inserted = await loop.run_in_executor(None, partial(db.insert_run_findings, rows))
-    for f, row in zip(findings, inserted):
-        f["id"] = row["id"]
-    return findings
-
-
-async def _review_findings(
-    loop, page_num: int | None, findings: list[dict], media_bytes: bytes, is_document: bool,
-    persona: str | None = None,
-) -> list[dict]:
-    """Run the AI review pass on already-inserted findings, persist each verdict,
-    and return the {finding_id, verdict, reason} rows (the shape the frontend's
-    page_review/document_review handlers expect)."""
-    if not findings:
-        return []
-    if is_document:
-        reviews = await loop.run_in_executor(None, partial(run_document_review, media_bytes, findings, persona))
-    else:
-        reviews = await loop.run_in_executor(None, partial(run_vision_review, media_bytes, findings, page_num, persona))
-
-    review_map = {r["finding_id"]: r for r in reviews}
-    applied = []
-    for f in findings:
-        rev = review_map.get(f["id"])
-        if rev:
-            f["review_status"] = rev["verdict"]
-            f["review_comment"] = rev["reason"]
-            await loop.run_in_executor(
-                None, partial(db.update_finding_review, str(f["id"]), rev["verdict"], rev["reason"])
-            )
-            applied.append(rev)
-    return applied
-
-
-# ── Background worker ────────────────────────────────────────────────────────
-
 async def process_run(job_id: str, token: dict) -> None:
-    """Process (or resume) a review run to completion, persisting progress to
-    Supabase as it goes. Always ends with status "completed" or "failed" —
-    never leaves a run silently stuck in "processing" from this process's
-    point of view (a killed process is the one case this can't protect against,
-    which is why History treats a long-stale "processing" run as resumable)."""
+    """Process a full-PDF review run in the background, saving results to Supabase."""
     loop = asyncio.get_running_loop()
+    pdf_handle: UploadedPDF | None = None
     try:
         run = await loop.run_in_executor(None, partial(db.fetch_run, job_id))
         if not run:
             return
 
+        settings = normalize_settings(run.get("model_settings") or {"model_id": run.get("model_id")})
         checkpoint_ids = run.get("checkpoint_ids") or []
         selected_checkpoints = [
             state.CHECKPOINT_MAP[cid] for cid in checkpoint_ids if cid in state.CHECKPOINT_MAP
         ]
-        page_checkpoints = [cp for cp in selected_checkpoints if cp.get("scope") != "document"]
-        doc_checkpoints = [cp for cp in selected_checkpoints if cp.get("scope") == "document"]
-        workflow_name = run.get("workflow_name") or run.get("workflow_id", "")
         wf_obj = next((w for w in state.WORKFLOWS if w["id"] == run.get("workflow_id")), {})
         wf_persona = wf_obj.get("persona") or None
 
-        try:
-            file_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, run["drive_url"]))
-            pdf_bytes = file_data["pdf_bytes"]
-        except Exception as e:
+        # Clear any partial findings if this is a retry
+        await loop.run_in_executor(None, partial(db.delete_all_run_findings, job_id))
+
+        # Step 1: Download full PDF from Drive once
+        _set_stage(job_id, "Downloading PDF from Google Drive…")
+        await loop.run_in_executor(None, partial(db.update_run, job_id, {
+            "current_stage": "Downloading PDF from Google Drive…",
+            "updated_at": _now_iso(),
+        }))
+        file_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, run["drive_url"]))
+        pdf_bytes = file_data["pdf_bytes"]
+
+        # Read page count only (zero JPEG rendering)
+        pdf_doc = fitz.open(stream=BytesIO(pdf_bytes), filetype="pdf")
+        total_pages = len(pdf_doc)
+        pdf_doc.close()
+
+        await loop.run_in_executor(None, partial(db.update_run, job_id, {
+            "total_pages": total_pages,
+            "current_stage": "Uploading full PDF to AI…",
+            "updated_at": _now_iso(),
+        }))
+        state.publish(job_id, "start", {
+            "total_pages": total_pages,
+            "title": run.get("document_name", ""),
+            "model_id": settings["model_id"],
+            "model_settings": settings,
+        })
+
+        # Step 2: Upload full PDF once to Gemini / OpenAI Files API
+        _set_stage(job_id, "Uploading full PDF to AI…")
+        pdf_handle = await loop.run_in_executor(
+            None, partial(upload_pdf, pdf_bytes, settings, f"{run.get('document_name') or 'document'}.pdf")
+        )
+        del pdf_bytes  # Free memory immediately after upload
+
+        # Step 3: Full-PDF review pass
+        _set_stage(job_id, "Reviewing full PDF document…")
+        await loop.run_in_executor(None, partial(db.update_run, job_id, {
+            "current_stage": "Reviewing full PDF document…",
+            "updated_at": _now_iso(),
+        }))
+
+        raw_findings = await loop.run_in_executor(
+            None,
+            partial(
+                run_full_pdf_check,
+                pdf_handle,
+                selected_checkpoints,
+                settings,
+                run.get("page_prompt") or None,
+                wf_persona,
+            ),
+        )
+
+        # Sort findings by page_num ascending (None/document-wide last)
+        raw_findings.sort(key=lambda f: (f.get("page_num") is None, f.get("page_num") or 999999))
+
+        inserted_findings: list[dict] = []
+        if raw_findings:
+            rows = [_finding_row(job_id, f) for f in raw_findings]
+            inserted_findings = await loop.run_in_executor(None, partial(db.insert_run_findings, rows))
+
+        state.publish(job_id, "findings", {"findings": inserted_findings})
+
+        # Step 4: Optional Pass 2 Double-Check (reuses the same uploaded PDF handle)
+        if inserted_findings and settings.get("enable_double_check", True):
+            _set_stage(job_id, f"Double-checking {len(inserted_findings)} findings (Pass 2)…")
             await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                "status": "failed", "error_message": f"Could not read the file: {e}", "updated_at": _now_iso(),
+                "current_stage": f"Double-checking {len(inserted_findings)} findings (Pass 2)…",
+                "updated_at": _now_iso(),
             }))
-            state.publish(job_id, "error", {"message": f"Could not read the file: {e}"})
-            return
-
-        try:
-            pdf_document = fitz.open(stream=BytesIO(pdf_bytes), filetype="pdf")
-        except Exception as e:
-            await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                "status": "failed", "error_message": f"Could not parse PDF: {e}", "updated_at": _now_iso(),
-            }))
-            state.publish(job_id, "error", {"message": f"Could not parse PDF: {e}"})
-            return
-
-        total_pages = len(pdf_document)
-        if run.get("total_pages") != total_pages:
-            await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                "total_pages": total_pages, "updated_at": _now_iso(),
-            }))
-        state.publish(job_id, "start", {"total_pages": total_pages, "title": run.get("document_name", "")})
-
-        del pdf_bytes  # fitz has its own copy; free ours early like the old code did
-
-        drive_folder_id = run.get("drive_folder_id")
-        runs_folder_id = os.getenv("DRIVE_RUNS_FOLDER_ID")
-        if not drive_folder_id and runs_folder_id:
-            try:
-                drive_folder_id = await loop.run_in_executor(
-                    None, partial(create_drive_subfolder, token, runs_folder_id, job_id)
-                )
-                await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                    "drive_folder_id": drive_folder_id, "updated_at": _now_iso(),
-                }))
-            except Exception as e:
-                print(f"[review] Drive folder creation failed for {job_id}: {e}")
-
-        start_page = (run.get("last_successful_page") or 0) + 1
-
-        if page_checkpoints and start_page <= total_pages:
-            for page_num in range(start_page, total_pages + 1):
-                try:
-                    if page_num == start_page and run.get("last_successful_page"):
-                        # This is a resume: page `start_page` is the one page that
-                        # could have partial data from the attempt that failed
-                        # (findings inserted but review/upload not finished) —
-                        # clear it so reprocessing can't create duplicates.
-                        await loop.run_in_executor(None, partial(db.delete_run_findings_for_slot, job_id, page_num))
-                        await loop.run_in_executor(None, partial(db.delete_run_page, job_id, page_num))
-
-                    page = pdf_document[page_num - 1]
-                    mat = fitz.Matrix(2, 2)
-                    pix = page.get_pixmap(matrix=mat, alpha=False)
-                    img_bytes = pix.tobytes(output="jpeg")
-
-                    upload_future = None
-                    if drive_folder_id:
-                        upload_future = loop.run_in_executor(
-                            None, partial(upload_jpeg_to_drive, token, drive_folder_id,
-                                          f"page_{page_num:03d}.jpg", img_bytes)
-                        )
-                    ai_future = loop.run_in_executor(
-                        None, partial(run_vision_check, img_bytes, page_checkpoints, page_num,
-                                      workflow_name, run.get("page_prompt") or None, wf_persona)
+            reviews = await loop.run_in_executor(
+                None,
+                partial(run_full_pdf_double_check, pdf_handle, inserted_findings, settings, wf_persona),
+            )
+            review_map = {r["finding_id"]: r for r in reviews}
+            for f in inserted_findings:
+                rev = review_map.get(f["id"])
+                if rev:
+                    f["review_status"] = rev["verdict"]
+                    f["review_comment"] = rev["reason"]
+                    await loop.run_in_executor(
+                        None,
+                        partial(db.update_finding_review, str(f["id"]), rev["verdict"], rev["reason"]),
                     )
+            state.publish(job_id, "reviews", {"reviews": reviews})
 
-                    drive_file_id = None
-                    if upload_future:
-                        try:
-                            drive_file_id = await upload_future
-                            await loop.run_in_executor(None, partial(db.insert_run_pages, [
-                                {"run_id": job_id, "page_num": page_num, "drive_file_id": drive_file_id}
-                            ]))
-                        except Exception as e:
-                            print(f"[review] Drive upload failed p{page_num}: {e}")
-
-                    state.publish(job_id, "page_ready", {
-                        "page": page_num, "total_pages": total_pages, "drive_file_id": drive_file_id,
-                    })
-
-                    findings = await ai_future
-                    findings = await _insert_findings(loop, job_id, page_num, findings, is_document=False)
-                    state.publish(job_id, "page_findings", {"page": page_num, "findings": findings})
-
-                    if findings:
-                        reviews = await _review_findings(loop, page_num, findings, img_bytes, is_document=False, persona=wf_persona)
-                        state.publish(job_id, "page_review", {"page": page_num, "reviews": reviews})
-
-                    await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                        "last_successful_page": page_num, "updated_at": _now_iso(),
-                    }))
-
-                except Exception as e:
-                    await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                        "status": "failed", "error_message": str(e), "updated_at": _now_iso(),
-                    }))
-                    state.publish(job_id, "partial_complete", {
-                        "last_successful_page": page_num - 1,
-                        "total_pages": total_pages,
-                        "error_message": str(e),
-                    })
-                    return
-            state.publish(job_id, "done", {})
-
-        pdf_document.close()
-        del pdf_document
-
-        doc_check_needed = bool(doc_checkpoints) or bool(run.get("doc_prompt"))
-        if doc_check_needed and not run.get("doc_check_done"):
-            state.publish(job_id, "document_start", {})
-            try:
-                # Clears any findings left behind by a previous attempt that
-                # inserted them but failed before finishing review (no-op if
-                # this is the first attempt — nothing to delete).
-                await loop.run_in_executor(None, partial(db.delete_run_findings_for_slot, job_id, None))
-                doc_file_data = await loop.run_in_executor(
-                    None, partial(get_file_as_pdf, token, run["drive_url"])
-                )
-                doc_pdf_bytes = doc_file_data["pdf_bytes"]
-                doc_findings = await loop.run_in_executor(
-                    None, partial(run_document_check, doc_pdf_bytes, doc_checkpoints, run.get("doc_prompt") or None, wf_persona)
-                )
-                doc_findings = await _insert_findings(loop, job_id, None, doc_findings, is_document=True)
-                state.publish(job_id, "document_findings", {"findings": doc_findings})
-
-                if doc_findings:
-                    doc_reviews = await _review_findings(loop, None, doc_findings, doc_pdf_bytes, is_document=True, persona=wf_persona)
-                    state.publish(job_id, "document_review", {"reviews": doc_reviews})
-
-                await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                    "doc_check_done": True, "updated_at": _now_iso(),
-                }))
-                del doc_pdf_bytes
-            except Exception as e:
-                await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                    "status": "failed", "error_message": f"Document-level check failed: {e}", "updated_at": _now_iso(),
-                }))
-                state.publish(job_id, "error", {"message": f"Document-level check failed: {e}"})
-                return
-
-        all_findings = await loop.run_in_executor(None, partial(db.fetch_run_findings, job_id))
-        total_findings = len(all_findings)
-        valid = sum(1 for f in all_findings if f.get("review_status") == "valid")
-        invalid = sum(1 for f in all_findings if f.get("review_status") == "invalid")
+        # Step 5: Mark completed
+        total_findings = len(inserted_findings)
+        valid = sum(1 for f in inserted_findings if f.get("review_status") == "valid")
+        invalid = sum(1 for f in inserted_findings if f.get("review_status") == "invalid")
         await loop.run_in_executor(None, partial(db.update_run, job_id, {
             "status": "completed",
+            "last_successful_page": total_pages,
+            "doc_check_done": True,
             "total_findings": total_findings,
             "valid_findings": valid,
             "invalid_findings": invalid,
+            "current_stage": "Completed",
+            "error_message": None,
             "updated_at": _now_iso(),
         }))
-        state.publish(job_id, "all_done", {"total_findings": total_findings})
+        state.publish(job_id, "all_done", {
+            "total_findings": total_findings,
+            "valid_findings": valid,
+            "invalid_findings": invalid,
+        })
 
     except asyncio.CancelledError:
-        # Raised by task.cancel() (the "Ongoing tasks" admin page's Cancel button).
-        # Whatever AI call was already in flight for the current page keeps running
-        # to completion in its background thread — asyncio can't interrupt that —
-        # but this stops anything further from being scheduled after it.
         try:
-            fresh = await loop.run_in_executor(None, partial(db.fetch_run, job_id))
-            last_page = (fresh or {}).get("last_successful_page") or 0
-            total = (fresh or {}).get("total_pages") or 0
             await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                "status": "cancelled", "error_message": "Cancelled by admin", "updated_at": _now_iso(),
-            }))
-            state.publish(job_id, "partial_complete", {
-                "last_successful_page": last_page,
-                "total_pages": total,
+                "status": "cancelled",
+                "current_stage": "Cancelled",
                 "error_message": "Cancelled by admin",
-            })
+                "updated_at": _now_iso(),
+            }))
+            state.publish(job_id, "error", {"message": "Cancelled by admin"})
         except Exception:
             pass
         raise
-    except Exception as e:
+    except Exception as exc:
         try:
             await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                "status": "failed", "error_message": str(e), "updated_at": _now_iso(),
+                "status": "failed",
+                "current_stage": "Failed",
+                "error_message": str(exc),
+                "updated_at": _now_iso(),
             }))
         except Exception:
             pass
-        state.publish(job_id, "error", {"message": str(e)})
+        state.publish(job_id, "error", {"message": str(exc)})
     finally:
+        if pdf_handle is not None:
+            await loop.run_in_executor(None, partial(delete_uploaded_pdf, pdf_handle))
         state._ACTIVE_JOBS.discard(job_id)
         state._RUN_TASKS.pop(job_id, None)

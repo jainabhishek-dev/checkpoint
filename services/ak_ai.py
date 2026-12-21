@@ -1,15 +1,47 @@
-"""AI functions for the AK (Answer Key) Review workflow.
+"""Full-PDF AI functions for the AK (Answer Key) Review workflow.
 
-Two-phase approach:
-  Phase 1 — extract_ak_questions: chapter PDF only → list of question stubs
-  Phase 2 — review_ak_exercise:   both PDFs + prompt → per-question verdicts for one exercise
+Uploads the Chapter PDF and Answer Key PDF ONCE via the active provider's
+Files API and reuses those handles across exercise listing, question
+extraction, and per-exercise answer verification — eliminating 25-40x
+redundant base64 PDF uploads per run.
 """
 
-import json
-import os
-import base64
+from __future__ import annotations
 
-from services.ai_client import load_model_config, parse_response
+import json
+from typing import Any, Literal
+from pydantic import BaseModel, Field
+
+from services.ai_client import UploadedPDF, generate_structured
+
+
+# ── Pydantic schemas ──────────────────────────────────────────────────────────
+
+class ExerciseListResponse(BaseModel):
+    exercises: list[str] = Field(default_factory=list)
+
+
+class QuestionStub(BaseModel):
+    page_no: int | None = None
+    exercise_no: str
+    question_no: str
+
+
+class QuestionListResponse(BaseModel):
+    questions: list[QuestionStub] = Field(default_factory=list)
+
+
+class AkQuestionVerdict(BaseModel):
+    page_no: int | None = None
+    exercise_no: str
+    question_no: str
+    present_in_ak: Literal["Yes", "No"]
+    answer_correct: Literal["Yes", "No", "Manual Review Required"]
+    suggestions: str | None = None
+
+
+class AkReviewResponse(BaseModel):
+    results: list[AkQuestionVerdict] = Field(default_factory=list)
 
 
 # ── Default prompt ─────────────────────────────────────────────────────────────
@@ -116,9 +148,6 @@ Important Instructions:
 - Treat every subpart as a separate answer-checking unit.\
 """
 
-
-# ── Prompts ────────────────────────────────────────────────────────────────────
-
 _EXERCISE_LIST_PROMPT = """\
 You are reading a Mathematics chapter PDF.
 
@@ -131,28 +160,31 @@ Important: If the chapter has an "Additional Exercise" section that contains lab
 (e.g. "A. Solve", "B. Application Based Questions", "C. Higher Order Thinking Skills",
 "D. Case Based Questions", "E. Assertion-Reason Based Questions"), list EACH sub-section
 as a separate entry: "Additional Exercise A", "Additional Exercise B", etc.
-Do NOT return a single "Additional Exercise" entry if sub-sections exist.
-
-Return a JSON array of strings only. No markdown, no explanation.
-Example: ["Exercise 5A", "Exercise 5B", "Exercise 5C", "Additional Exercise A", "Additional Exercise B"]\
+Do NOT return a single "Additional Exercise" entry if sub-sections exist.\
 """
 
 _BATCH_EXTRACTION_PROMPT_TEMPLATE = """\
 You are reading a Mathematics chapter PDF.
 
-Extract ALL questions ONLY from these specific exercises: {exercise_names}
+Extract ALL questions ONLY from this specific exercise: "{exercise_name}"
 
 Rules:
 - Treat every subpart independently (e.g. 1, 2(a), 2(b), 3(c)(i)).
 - Do NOT extract questions from Solved Examples, Activities, or any other non-exercise content.
-- Include every question and every subpart from the listed exercises — do not stop early.
+- Include every question and every subpart from "{exercise_name}" — do not stop early.
+- Set page_no to the 1-based page number where each question appears, and exercise_no to "{exercise_name}".\
+"""
 
-Return a JSON array only. No markdown, no explanation.
-Each element must have:
-  "page_no": integer (page number where the question appears),
-  "exercise_no": string (exactly as listed above),
-  "question_no": string (e.g. "1", "2(a)", "3(b)(i)")
-\
+_EXERCISE_VERIFICATION_PROMPT_TEMPLATE = """\
+You are verifying that all questions from a specific exercise in the attached chapter PDF have been captured.
+
+Exercise to verify: {exercise_no}
+
+Questions already found:
+{found_json}
+
+Scan the chapter PDF carefully for {exercise_no} and return ONLY questions that were MISSED (not already in the list above).
+Return an empty questions list if nothing is missing.\
 """
 
 _EXERCISE_REVIEW_PROMPT_TEMPLATE = """\
@@ -161,419 +193,90 @@ DOCUMENT 2 (second attachment): The ANSWER KEY PDF (contains the answers to chec
 
 Exercise to review: {exercise_no}
 
-Questions from this exercise that need to be reviewed (already extracted from the chapter):
+Questions from this exercise to review:
 {questions_json}
 
 For each question above:
 1. Locate the question in DOCUMENT 1 (Chapter PDF).
 2. Locate the corresponding answer in DOCUMENT 2 (Answer Key PDF).
-3. Independently solve the question.
-4. Fill in: present_in_ak, answer_correct, suggestions.
+3. Independently solve the question step by step.
+4. Return present_in_ak, answer_correct, and suggestions.
 
 --- Review Instructions ---
 {review_prompt}
 --- End of Review Instructions ---
 
-Return a JSON array only. No markdown, no explanation.
-Return one object per question in the same order as the input list.
-Schema:
-[{{"page_no": <int>, "exercise_no": "<str>", "question_no": "<str>", "present_in_ak": "Yes|No", "answer_correct": "Yes|No|Manual Review Required", "suggestions": "<str or null>"}}]\
+Return one object per question in the exact same order as the input list.\
 """
 
 
-# ── Gemini runners ─────────────────────────────────────────────────────────────
+# ── Public AI calls ───────────────────────────────────────────────────────────
 
-def _run_gemini_list_exercises(chapter_bytes: bytes, config: dict) -> list[str]:
-    import google.generativeai as genai
-
-    api_key = os.getenv(config["api_key_env"])
-    if not api_key:
-        raise RuntimeError(f"API key not found. Set '{config['api_key_env']}'.")
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel(
-        model_name=config["model"],
-        generation_config=genai.types.GenerationConfig(
-            temperature=0.1,
-            max_output_tokens=1024,  # exercise names are tiny output
-        ),
+def list_exercises(chapter_pdf: UploadedPDF, settings: dict[str, Any]) -> list[str]:
+    res = generate_structured(
+        prompt=_EXERCISE_LIST_PROMPT,
+        schema_model=ExerciseListResponse,
+        settings=settings,
+        pdf_handles=[chapter_pdf],
     )
-    chapter_data = base64.standard_b64encode(chapter_bytes).decode("utf-8")
-    response = model.generate_content([
-        {"mime_type": "application/pdf", "data": chapter_data},
-        _EXERCISE_LIST_PROMPT,
-    ])
-    result = parse_response(response.text)
-    # parse_response returns list[dict], but here the AI returns list[str]
-    # handle both: if strings returned directly, use them; if dicts, extract name field
-    names = []
-    for item in result:
-        if isinstance(item, str):
-            names.append(item)
-        elif isinstance(item, dict):
-            names.append(str(next(iter(item.values()))))
-    # Fallback: parse raw text if JSON parsing failed
-    if not names:
-        import re, json as _json
-        try:
-            raw = response.text.strip()
-            raw = re.sub(r"^```(?:json)?\s*", "", raw)
-            raw = re.sub(r"\s*```$", "", raw)
-            parsed = _json.loads(raw)
-            if isinstance(parsed, list):
-                names = [str(x) for x in parsed if x]
-        except Exception:
-            pass
-    return names
+    return [name.strip() for name in res.exercises if name and name.strip()]
 
 
-def _run_gemini_extract_batch(chapter_bytes: bytes, exercise_names: list[str], config: dict) -> list[dict]:
-    import google.generativeai as genai
-
-    api_key = os.getenv(config["api_key_env"])
-    if not api_key:
-        raise RuntimeError(f"API key not found. Set '{config['api_key_env']}'.")
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel(
-        model_name=config["model"],
-        generation_config=genai.types.GenerationConfig(
-            temperature=0.1,
-            max_output_tokens=config["max_tokens"],
-        ),
-    )
-    chapter_data = base64.standard_b64encode(chapter_bytes).decode("utf-8")
-    names_str = ", ".join(f'"{n}"' for n in exercise_names)
-    prompt = _BATCH_EXTRACTION_PROMPT_TEMPLATE.replace("{exercise_names}", names_str)
-    response = model.generate_content([
-        {"mime_type": "application/pdf", "data": chapter_data},
-        prompt,
-    ])
-    return parse_response(response.text)
-
-
-def _run_gemini_review_exercise(
-    chapter_bytes: bytes,
-    ak_bytes: bytes,
-    exercise_no: str,
-    questions: list[dict],
-    review_prompt: str,
-    config: dict,
+def extract_exercise_questions(
+    chapter_pdf: UploadedPDF,
+    exercise_name: str,
+    settings: dict[str, Any],
 ) -> list[dict]:
-    import google.generativeai as genai
-
-    api_key = os.getenv(config["api_key_env"])
-    if not api_key:
-        raise RuntimeError(f"API key not found. Set '{config['api_key_env']}'.")
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel(
-        model_name=config["model"],
-        generation_config=genai.types.GenerationConfig(
-            temperature=config["temperature"],
-            max_output_tokens=config["max_tokens"],
-        ),
+    prompt = _BATCH_EXTRACTION_PROMPT_TEMPLATE.replace("{exercise_name}", exercise_name)
+    res = generate_structured(
+        prompt=prompt,
+        schema_model=QuestionListResponse,
+        settings=settings,
+        pdf_handles=[chapter_pdf],
     )
-    chapter_data = base64.standard_b64encode(chapter_bytes).decode("utf-8")
-    ak_data = base64.standard_b64encode(ak_bytes).decode("utf-8")
-    prompt = (
-        _EXERCISE_REVIEW_PROMPT_TEMPLATE
-        .replace("{exercise_no}", exercise_no)
-        .replace("{questions_json}", json.dumps(questions, indent=2))
-        .replace("{review_prompt}", review_prompt)
-    )
-    response = model.generate_content([
-        {"mime_type": "application/pdf", "data": chapter_data},
-        {"mime_type": "application/pdf", "data": ak_data},
-        prompt,
-    ])
-    return parse_response(response.text)
-
-
-# ── Anthropic runners ──────────────────────────────────────────────────────────
-
-def _run_anthropic_list_exercises(chapter_bytes: bytes, config: dict) -> list[str]:
-    import anthropic
-
-    api_key = os.getenv(config["api_key_env"])
-    if not api_key:
-        raise RuntimeError(f"API key not found. Set '{config['api_key_env']}'.")
-    client = anthropic.Anthropic(api_key=api_key)
-    chapter_data = base64.standard_b64encode(chapter_bytes).decode("utf-8")
-    message = client.messages.create(
-        model=config["model"],
-        max_tokens=1024,
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": chapter_data}},
-                {"type": "text", "text": _EXERCISE_LIST_PROMPT},
-            ],
-        }],
-    )
-    raw_text = message.content[0].text
-    result = parse_response(raw_text)
-    names = []
-    for item in result:
-        if isinstance(item, str):
-            names.append(item)
-        elif isinstance(item, dict):
-            names.append(str(next(iter(item.values()))))
-    if not names:
-        import re, json as _json
-        try:
-            raw = raw_text.strip()
-            raw = re.sub(r"^```(?:json)?\s*", "", raw)
-            raw = re.sub(r"\s*```$", "", raw)
-            parsed = _json.loads(raw)
-            if isinstance(parsed, list):
-                names = [str(x) for x in parsed if x]
-        except Exception:
-            pass
-    return names
-
-
-def _run_anthropic_extract_batch(chapter_bytes: bytes, exercise_names: list[str], config: dict) -> list[dict]:
-    import anthropic
-
-    api_key = os.getenv(config["api_key_env"])
-    if not api_key:
-        raise RuntimeError(f"API key not found. Set '{config['api_key_env']}'.")
-    client = anthropic.Anthropic(api_key=api_key)
-    chapter_data = base64.standard_b64encode(chapter_bytes).decode("utf-8")
-    names_str = ", ".join(f'"{n}"' for n in exercise_names)
-    prompt = _BATCH_EXTRACTION_PROMPT_TEMPLATE.replace("{exercise_names}", names_str)
-    message = client.messages.create(
-        model=config["model"],
-        max_tokens=config["max_tokens"],
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": chapter_data}},
-                {"type": "text", "text": prompt},
-            ],
-        }],
-    )
-    return parse_response(message.content[0].text)
-
-
-def _run_anthropic_review_exercise(
-    chapter_bytes: bytes,
-    ak_bytes: bytes,
-    exercise_no: str,
-    questions: list[dict],
-    review_prompt: str,
-    config: dict,
-) -> list[dict]:
-    import anthropic
-
-    api_key = os.getenv(config["api_key_env"])
-    if not api_key:
-        raise RuntimeError(f"API key not found. Set '{config['api_key_env']}'.")
-    client = anthropic.Anthropic(api_key=api_key)
-    chapter_data = base64.standard_b64encode(chapter_bytes).decode("utf-8")
-    ak_data = base64.standard_b64encode(ak_bytes).decode("utf-8")
-    prompt = (
-        _EXERCISE_REVIEW_PROMPT_TEMPLATE
-        .replace("{exercise_no}", exercise_no)
-        .replace("{questions_json}", json.dumps(questions, indent=2))
-        .replace("{review_prompt}", review_prompt)
-    )
-    message = client.messages.create(
-        model=config["model"],
-        max_tokens=config["max_tokens"],
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": chapter_data}},
-                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": ak_data}},
-                {"type": "text", "text": prompt},
-            ],
-        }],
-    )
-    return parse_response(message.content[0].text)
-
-
-# ── Verification prompt ────────────────────────────────────────────────────────
-
-_EXERCISE_VERIFICATION_PROMPT_TEMPLATE = """\
-You are verifying that all questions from a specific exercise have been captured.
-
-Exercise to verify: {exercise_no}
-
-Questions already found:
-{found_json}
-
-Please scan the chapter PDF carefully for Exercise {exercise_no} and identify ANY questions I missed.
-Only include questions NOT already in the list above.
-Return a JSON array only. Empty array [] if nothing is missing. No markdown, no explanation.
-Same schema: [{{"page_no": <int>, "exercise_no": "<str>", "question_no": "<str>"}}]\
-"""
-
-
-def _run_gemini_verify_exercise(
-    chapter_bytes: bytes,
-    exercise_no: str,
-    found_questions: list[dict],
-    config: dict,
-) -> list[dict]:
-    import google.generativeai as genai
-
-    api_key = os.getenv(config["api_key_env"])
-    if not api_key:
-        raise RuntimeError(f"API key not found. Set '{config['api_key_env']}'.")
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel(
-        model_name=config["model"],
-        generation_config=genai.types.GenerationConfig(
-            temperature=0.1,
-            max_output_tokens=config["max_tokens"],
-        ),
-    )
-    chapter_data = base64.standard_b64encode(chapter_bytes).decode("utf-8")
-    prompt = (
-        _EXERCISE_VERIFICATION_PROMPT_TEMPLATE
-        .replace("{exercise_no}", exercise_no)
-        .replace("{found_json}", json.dumps(found_questions, indent=2))
-    )
-    response = model.generate_content([
-        {"mime_type": "application/pdf", "data": chapter_data},
-        prompt,
-    ])
-    return parse_response(response.text)
-
-
-def _run_anthropic_verify_exercise(
-    chapter_bytes: bytes,
-    exercise_no: str,
-    found_questions: list[dict],
-    config: dict,
-) -> list[dict]:
-    import anthropic
-
-    api_key = os.getenv(config["api_key_env"])
-    if not api_key:
-        raise RuntimeError(f"API key not found. Set '{config['api_key_env']}'.")
-    client = anthropic.Anthropic(api_key=api_key)
-    chapter_data = base64.standard_b64encode(chapter_bytes).decode("utf-8")
-    prompt = (
-        _EXERCISE_VERIFICATION_PROMPT_TEMPLATE
-        .replace("{exercise_no}", exercise_no)
-        .replace("{found_json}", json.dumps(found_questions, indent=2))
-    )
-    message = client.messages.create(
-        model=config["model"],
-        max_tokens=config["max_tokens"],
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": chapter_data}},
-                {"type": "text", "text": prompt},
-            ],
-        }],
-    )
-    return parse_response(message.content[0].text)
-
-
-# ── Provider dispatchers ───────────────────────────────────────────────────────
-
-def _run_list_exercises(chapter_bytes: bytes, config: dict) -> list[str]:
-    provider = config.get("provider", "gemini")
-    if provider == "gemini":
-        return _run_gemini_list_exercises(chapter_bytes, config)
-    elif provider == "anthropic":
-        return _run_anthropic_list_exercises(chapter_bytes, config)
-    return []
-
-
-def _run_extract_batch(chapter_bytes: bytes, exercise_names: list[str], config: dict) -> list[dict]:
-    provider = config.get("provider", "gemini")
-    if provider == "gemini":
-        results = _run_gemini_extract_batch(chapter_bytes, exercise_names, config)
-    elif provider == "anthropic":
-        results = _run_anthropic_extract_batch(chapter_bytes, exercise_names, config)
-    else:
-        return []
-    required = {"exercise_no", "question_no"}
-    return [r for r in results if isinstance(r, dict) and required.issubset(r.keys())]
-
-
-def _run_verify_exercise(
-    chapter_bytes: bytes,
-    exercise_no: str,
-    found_questions: list[dict],
-    config: dict,
-) -> list[dict]:
-    provider = config.get("provider", "gemini")
-    if provider == "gemini":
-        results = _run_gemini_verify_exercise(chapter_bytes, exercise_no, found_questions, config)
-    elif provider == "anthropic":
-        results = _run_anthropic_verify_exercise(chapter_bytes, exercise_no, found_questions, config)
-    else:
-        return []
-    required = {"exercise_no", "question_no"}
-    return [r for r in results if isinstance(r, dict) and required.issubset(r.keys())]
-
-
-# ── Public API ─────────────────────────────────────────────────────────────────
-
-def list_exercises(chapter_bytes: bytes) -> list[str]:
-    """
-    Call 1: Return the ordered list of exercise names in the chapter.
-    Output is small (just names) — never truncates.
-
-    Returns: ["Exercise 5A", "Exercise 5B", ..., "Additional Exercise"]
-    """
-    config = load_model_config()
-    return _run_list_exercises(chapter_bytes, config)
-
-
-def extract_exercise_questions(chapter_bytes: bytes, exercise_name: str) -> list[dict]:
-    """
-    Call per exercise: Extract all questions from a single named exercise.
-    One exercise at a time = focused, never truncates.
-
-    Returns: [{"page_no": int, "exercise_no": str, "question_no": str}, ...]
-    """
-    config = load_model_config()
-    results = _run_extract_batch(chapter_bytes, [exercise_name], config)
-    required = {"exercise_no", "question_no"}
-    return [r for r in results if isinstance(r, dict) and required.issubset(r.keys())]
+    return [q.model_dump() for q in res.questions]
 
 
 def verify_exercise_questions(
-    chapter_bytes: bytes,
+    chapter_pdf: UploadedPDF,
     exercise_no: str,
     found_questions: list[dict],
+    settings: dict[str, Any],
 ) -> list[dict]:
-    """
-    Verification pass: check if any questions in exercise_no were missed.
-    Returns only NEW question stubs not already in found_questions.
-    Returns [] if nothing is missing (converged).
-    """
-    config = load_model_config()
-    return _run_verify_exercise(chapter_bytes, exercise_no, found_questions, config)
+    prompt = (
+        _EXERCISE_VERIFICATION_PROMPT_TEMPLATE
+        .replace("{exercise_no}", exercise_no)
+        .replace("{found_json}", json.dumps(found_questions, indent=2))
+    )
+    res = generate_structured(
+        prompt=prompt,
+        schema_model=QuestionListResponse,
+        settings=settings,
+        pdf_handles=[chapter_pdf],
+    )
+    return [q.model_dump() for q in res.questions]
 
 
 def review_ak_exercise(
-    chapter_bytes: bytes,
-    ak_bytes: bytes,
+    chapter_pdf: UploadedPDF,
+    ak_pdf: UploadedPDF,
     exercise_no: str,
     questions: list[dict],
     review_prompt: str,
+    settings: dict[str, Any],
 ) -> list[dict]:
-    """
-    Phase 2: Review one exercise — compare questions against the AK PDF.
-
-    Returns completed question rows:
-        [{"page_no", "exercise_no", "question_no", "present_in_ak", "answer_correct", "suggestions"}, ...]
-    """
     if not questions:
         return []
-    config = load_model_config()
-    provider = config.get("provider", "gemini")
-    if provider == "gemini":
-        results = _run_gemini_review_exercise(chapter_bytes, ak_bytes, exercise_no, questions, review_prompt, config)
-    elif provider == "anthropic":
-        results = _run_anthropic_review_exercise(chapter_bytes, ak_bytes, exercise_no, questions, review_prompt, config)
-    else:
-        return []
-    required = {"question_no", "present_in_ak", "answer_correct"}
-    return [r for r in results if isinstance(r, dict) and required.issubset(r.keys())]
+    prompt = (
+        _EXERCISE_REVIEW_PROMPT_TEMPLATE
+        .replace("{exercise_no}", exercise_no)
+        .replace("{questions_json}", json.dumps(questions, indent=2))
+        .replace("{review_prompt}", review_prompt)
+    )
+    res = generate_structured(
+        prompt=prompt,
+        schema_model=AkReviewResponse,
+        settings=settings,
+        pdf_handles=[chapter_pdf, ak_pdf],
+    )
+    return [r.model_dump() for r in res.results]

@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import tempfile
-from pathlib import Path
+from typing import Any
 
 import db
 
@@ -21,31 +20,60 @@ def _load_super_admins() -> set[str]:
 
 SUPER_ADMINS: set[str] = _load_super_admins()
 
-# Temp directory for per-job files (CIC/AK job.json until Phase 3 moves them to Supabase)
-_JOBS_DIR = Path(tempfile.gettempdir()) / "checkpoint_jobs"
-_JOBS_DIR.mkdir(exist_ok=True)
-
 # Job IDs with a background processing task currently running in THIS process.
 # Assumes a single backend worker (--workers 1 in Dockerfile / railway.json).
 _ACTIVE_JOBS: set[str] = set()
 
-# Live-view fan-out for review runs: each SSE connection that attaches while a
-# run is still processing gets its own queue, fed by the background task via
-# publish(). Closing every browser tab watching a run does not stop it.
-_JOB_SUBSCRIBERS: dict[str, list["asyncio.Queue"]] = {}
+# Live-view fan-out for all background runs (Review, CIC, AK): each SSE
+# connection attaches its own queue, fed via publish(). Closing every browser
+# tab watching a run NEVER stops the background task.
+_JOB_SUBSCRIBERS: dict[str, list[asyncio.Queue]] = {}
 
-# Task handles for currently-running background runs, keyed by job_id — lets
-# the "Ongoing tasks" admin page cancel an active task via task.cancel().
-_RUN_TASKS: dict[str, "asyncio.Task"] = {}
+# Live background tasks keyed by job_id, across all 3 workflow types
+# (review, cic, ak). Each entry stores:
+#   {"task": asyncio.Task, "job_type": str, "document_name": str,
+#    "workflow_name": str, "checked_by": str, "started_at": str,
+#    "model_id": str, "current_stage": str}
+_RUN_TASKS: dict[str, dict[str, Any]] = {}
 
 
-def subscribe(job_id: str) -> "asyncio.Queue":
+def register_task(
+    job_id: str,
+    task: asyncio.Task,
+    *,
+    job_type: str,
+    document_name: str,
+    workflow_name: str,
+    checked_by: str,
+    started_at: str,
+    model_id: str,
+    current_stage: str = "Starting…",
+) -> None:
+    _RUN_TASKS[job_id] = {
+        "task": task,
+        "job_type": job_type,
+        "document_name": document_name,
+        "workflow_name": workflow_name,
+        "checked_by": checked_by,
+        "started_at": started_at,
+        "model_id": model_id,
+        "current_stage": current_stage,
+    }
+
+
+def set_task_stage(job_id: str, stage: str) -> None:
+    entry = _RUN_TASKS.get(job_id)
+    if entry is not None:
+        entry["current_stage"] = stage
+
+
+def subscribe(job_id: str) -> asyncio.Queue:
     q: asyncio.Queue = asyncio.Queue()
     _JOB_SUBSCRIBERS.setdefault(job_id, []).append(q)
     return q
 
 
-def unsubscribe(job_id: str, q: "asyncio.Queue") -> None:
+def unsubscribe(job_id: str, q: asyncio.Queue) -> None:
     subs = _JOB_SUBSCRIBERS.get(job_id)
     if not subs:
         return
@@ -74,7 +102,6 @@ ADMINS: set[str] = set()
 # ── Reload helpers ─────────────────────────────────────────────────────────────
 
 def _group_by_cat(checkpoints: list[dict]) -> dict[str, list[dict]]:
-    """Internal — avoids importing utils (which imports state) and causing a cycle."""
     result: dict[str, list[dict]] = {}
     for cp in checkpoints:
         result.setdefault(cp["category"], []).append(cp)

@@ -539,6 +539,69 @@ def fetch_ak_question_results(run_id: str) -> list[dict]:
     return resp.json()
 
 
+def delete_all_run_findings(run_id: str) -> None:
+    """Delete all findings for a run (used before retrying a full-PDF review)."""
+    resp = _client().delete(
+        f"{_base_url()}/run_findings",
+        headers=_headers(),
+        params={"run_id": f"eq.{run_id}"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
+def delete_cic_comments(run_id: str) -> None:
+    """Delete all CIC comment verdicts for a run (used before retrying)."""
+    resp = _client().delete(
+        f"{_base_url()}/cic_comments",
+        headers=_headers(),
+        params={"run_id": f"eq.{run_id}"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
+def delete_ak_question_results(run_id: str) -> None:
+    """Delete all AK question results for a run (used before retrying)."""
+    resp = _client().delete(
+        f"{_base_url()}/ak_question_results",
+        headers=_headers(),
+        params={"run_id": f"eq.{run_id}"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+
+
+# ── User settings helpers ─────────────────────────────────────────────────────
+
+def fetch_user_settings(email: str) -> dict | None:
+    """Fetch per-user AI model settings from Supabase, or None if not saved yet."""
+    resp = _client().get(
+        f"{_base_url()}/user_settings",
+        headers=_headers(),
+        params={"email": f"eq.{email.strip().lower()}", "limit": "1"},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return data[0] if data else None
+
+
+def upsert_user_settings(row: dict) -> dict:
+    """Insert or update per-user AI model settings in Supabase."""
+    headers = {**_headers(), "Prefer": "resolution=merge-duplicates,return=representation"}
+    resp = _client().post(
+        f"{_base_url()}/user_settings",
+        headers=headers,
+        params={"on_conflict": "email"},
+        json=row,
+        timeout=10,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return data[0] if isinstance(data, list) else data
+
+
 def update_ak_run(run_id: str, fields: dict) -> None:
     """PATCH arbitrary fields on an ak_run row."""
     resp = _client().patch(

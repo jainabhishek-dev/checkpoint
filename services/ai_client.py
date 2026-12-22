@@ -2,21 +2,19 @@
 and OpenAI ChatGPT (openai Responses API).
 
 Features:
-- Full-PDF upload once via each provider's Files API with automatic cleanup.
+- Stream-from-disk PDF upload via each provider's Files API (near-zero RAM).
+- Remote file status check & reuse for instant Retry without re-downloading.
 - Strict Structured Outputs via Pydantic schemas for both Gemini and OpenAI.
 - Automatic exponential backoff retries on transient 429 / 5xx / timeout errors.
-- Per-model thinking_level / reasoning.effort, PDF detail, and verbosity support.
 """
 
 from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from io import BytesIO
 import json
 import os
 import re
-import tempfile
 import time
 from typing import Any, Type, TypeVar
 
@@ -51,7 +49,7 @@ class UploadedPDF:
 
     provider: str
     ref: Any  # Gemini File object or OpenAI file_id string
-    name: str  # Identifier for cleanup/logging
+    name: str  # Resource identifier stored in Supabase for instant Retry & cleanup
 
 
 # ── Retry helper ──────────────────────────────────────────────────────────────
@@ -97,59 +95,76 @@ def _openai_client():
     return OpenAI(api_key=api_key, timeout=600.0)
 
 
-# ── PDF upload / cleanup ──────────────────────────────────────────────────────
+# ── PDF upload / reuse / cleanup ──────────────────────────────────────────────
 
-def upload_pdf(pdf_bytes: bytes, settings: dict[str, Any], filename: str = "document.pdf") -> UploadedPDF:
-    """Upload a full PDF once to the active model's provider Files API."""
+def upload_pdf_from_path(
+    pdf_path: str,
+    settings: dict[str, Any],
+    filename: str = "document.pdf",
+) -> UploadedPDF:
+    """Stream-upload a full PDF directly from disk to the active provider's Files API."""
     cfg = normalize_settings(settings)
     spec = get_model_spec(cfg["model_id"])
     provider = spec["provider"]
 
     if provider == "gemini":
         client = _gemini_client()
-        tmp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
-                tf.write(pdf_bytes)
-                tmp_path = tf.name
-
-            file_ref = _with_retry(
-                lambda: client.files.upload(
-                    file=tmp_path,
-                    config={"mime_type": "application/pdf", "display_name": filename[:120]},
-                )
+        file_ref = _with_retry(
+            lambda: client.files.upload(
+                file=pdf_path,
+                config={"mime_type": "application/pdf", "display_name": filename[:120]},
             )
-            # Wait briefly if Google needs processing time for larger PDFs
-            deadline = time.time() + 120
-            while getattr(getattr(file_ref, "state", None), "name", None) == "PROCESSING":
-                if time.time() > deadline:
-                    raise TimeoutError(f"Timed out waiting for Gemini to process '{filename}'.")
-                time.sleep(2)
-                file_ref = client.files.get(name=file_ref.name)
-            if getattr(getattr(file_ref, "state", None), "name", None) == "FAILED":
-                raise RuntimeError(f"Gemini file processing failed for '{filename}'.")
-            return UploadedPDF(provider="gemini", ref=file_ref, name=file_ref.name)
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+        )
+        deadline = time.time() + 180
+        while getattr(getattr(file_ref, "state", None), "name", None) == "PROCESSING":
+            if time.time() > deadline:
+                raise TimeoutError(f"Timed out waiting for Gemini to process '{filename}'.")
+            time.sleep(2)
+            file_ref = client.files.get(name=file_ref.name)
+        if getattr(getattr(file_ref, "state", None), "name", None) == "FAILED":
+            raise RuntimeError(f"Gemini file processing failed for '{filename}'.")
+        return UploadedPDF(provider="gemini", ref=file_ref, name=file_ref.name)
 
     if provider == "openai":
         client = _openai_client()
         safe_name = filename if filename.lower().endswith(".pdf") else f"{filename}.pdf"
 
         def _do_upload():
-            return client.files.create(
-                file=(safe_name, BytesIO(pdf_bytes), "application/pdf"),
-                purpose="user_data",
-            )
+            with open(pdf_path, "rb") as fh:
+                return client.files.create(
+                    file=(safe_name, fh, "application/pdf"),
+                    purpose="user_data",
+                )
 
         uploaded = _with_retry(_do_upload)
         return UploadedPDF(provider="openai", ref=uploaded.id, name=uploaded.id)
 
     raise ValueError(f"Unsupported provider: {provider}")
+
+
+def reuse_uploaded_pdf(provider: str, name: str) -> UploadedPDF | None:
+    """Verify whether a previously uploaded remote PDF is still active on the provider.
+
+    Returns an UploadedPDF handle ready for immediate reuse (<1s), or None if the
+    file expired, was deleted, or cannot be retrieved (caller then re-uploads).
+    """
+    if not provider or not name:
+        return None
+    try:
+        if provider == "gemini":
+            file_ref = _gemini_client().files.get(name=name)
+            state_name = getattr(getattr(file_ref, "state", None), "name", None)
+            if state_name == "ACTIVE":
+                return UploadedPDF(provider="gemini", ref=file_ref, name=file_ref.name)
+            return None
+        if provider == "openai":
+            info = _openai_client().files.retrieve(name)
+            if getattr(info, "status", None) in ("processed", "uploaded"):
+                return UploadedPDF(provider="openai", ref=info.id, name=info.id)
+            return None
+    except Exception as exc:
+        print(f"[ai_client] Saved {provider} file {name} not reusable (will re-upload): {exc}")
+    return None
 
 
 def delete_uploaded_pdf(handle: UploadedPDF | None) -> None:
@@ -165,47 +180,11 @@ def delete_uploaded_pdf(handle: UploadedPDF | None) -> None:
         print(f"[ai_client] Non-fatal cleanup error for {handle.provider} file {handle.name}: {exc}")
 
 
-def create_pdf_cache(
-    pdf_handle: UploadedPDF,
-    settings: dict[str, Any],
-    ttl: str = "1800s",
-) -> str | None:
-    """Best-effort Gemini Explicit Context Cache for an uploaded full PDF.
-
-    When running multiple category passes (or Pass 2 double-check) against the
-    same PDF, caching avoids re-processing the PDF tokens on every call.
-    Returns the cache resource name on success, or None if not applicable
-    (OpenAI, small PDF below cache threshold, or unsupported model).
-    """
-    if pdf_handle.provider != "gemini":
-        return None
-    cfg = normalize_settings(settings)
-    model_id = get_model_spec(cfg["model_id"])["id"]
-    try:
-        from google.genai import types
-
-        client = _gemini_client()
-        cache = client.caches.create(
-            model=model_id,
-            config=types.CreateCachedContentConfig(
-                contents=[pdf_handle.ref],
-                ttl=ttl,
-            ),
-        )
-        return getattr(cache, "name", None)
-    except Exception as exc:
-        print(f"[ai_client] Gemini context cache skipped (will pass PDF handle directly): {exc}")
-        return None
-
-
-def delete_pdf_cache(cache_name: str | None) -> None:
-    """Best-effort cleanup of a Gemini Context Cache."""
-    if not cache_name:
+def delete_remote_pdf_by_ref(provider: str, name: str) -> None:
+    """Best-effort cleanup by raw (provider, name) when switching providers on retry."""
+    if not provider or not name:
         return
-    try:
-        _gemini_client().caches.delete(name=cache_name)
-    except Exception as exc:
-        print(f"[ai_client] Non-fatal cache cleanup error for {cache_name}: {exc}")
+    delete_uploaded_pdf(UploadedPDF(provider=provider, ref=None, name=name))
 
 
 # ── OpenAI strict JSON schema normalization ───────────────────────────────────
@@ -233,7 +212,6 @@ def _make_openai_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
             if key in node and isinstance(node[key], list):
                 for item in node[key]:
                     _visit(item)
-        # OpenAI strict schema forbids sibling keywords alongside $ref
         if "$ref" in node and len(node) > 1:
             ref_val = node["$ref"]
             node.clear()
@@ -243,7 +221,7 @@ def _make_openai_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-# ── JSON parsing fallback ─────────────────────────────────────────────────────
+# ── JSON parsing & truncated-output recovery ──────────────────────────────────
 
 def _strip_fences(raw: str) -> str:
     text = (raw or "").strip()
@@ -253,7 +231,7 @@ def _strip_fences(raw: str) -> str:
 
 
 def _extract_complete_objects(text: str) -> list[dict]:
-    """Recover complete JSON objects if a very dense response was truncated near max_output_tokens."""
+    """Recover complete JSON objects if a dense response clipped near max_output_tokens."""
     objects: list[dict] = []
     depth = 0
     start = -1
@@ -302,7 +280,6 @@ def _parse_pydantic(raw_text: str, schema_model: Type[T]) -> T:
                 return schema_model.model_validate_json(cleaned[start : end + 1])
             except Exception:
                 pass
-        # Truncated JSON recovery for single-list wrapper schemas (e.g. {"findings": [...]})
         fields = list(getattr(schema_model, "model_fields", {}).keys())
         if len(fields) == 1:
             field_name = fields[0]
@@ -324,10 +301,9 @@ def generate_structured(
     schema_model: Type[T],
     settings: dict[str, Any],
     pdf_handles: list[UploadedPDF] | None = None,
-    cached_content: str | None = None,
 ) -> T:
     """Call the user's selected Gemini or OpenAI model with optional uploaded PDFs
-    (or a Gemini context cache) and return a validated Pydantic instance of `schema_model`."""
+    and return a validated Pydantic instance of `schema_model`."""
     cfg = normalize_settings(settings)
     spec = get_model_spec(cfg["model_id"])
     provider = spec["provider"]
@@ -338,11 +314,14 @@ def generate_structured(
         from google.genai import types
 
         client = _gemini_client()
-        # If a Gemini explicit context cache already holds the PDF(s), only pass the prompt in contents
-        contents: list[Any] = [prompt] if cached_content else ([h.ref for h in pdfs] + [prompt])
+        contents: list[Any] = [h.ref for h in pdfs] + [prompt]
 
         lvl_upper = cfg["thinking_level"].upper()
-        thinking_enum = getattr(types.ThinkingLevel, lvl_upper, lvl_upper) if hasattr(types, "ThinkingLevel") else lvl_upper
+        thinking_enum = (
+            getattr(types.ThinkingLevel, lvl_upper, lvl_upper)
+            if hasattr(types, "ThinkingLevel")
+            else lvl_upper
+        )
 
         config_kwargs: dict[str, Any] = {
             "response_mime_type": "application/json",
@@ -352,9 +331,7 @@ def generate_structured(
                 thinking_level=thinking_enum,
             ),
         }
-        if cached_content:
-            config_kwargs["cached_content"] = cached_content
-        if pdfs or cached_content:
+        if pdfs:
             detail_map = {
                 "low": types.MediaResolution.MEDIA_RESOLUTION_LOW,
                 "medium": types.MediaResolution.MEDIA_RESOLUTION_MEDIUM,

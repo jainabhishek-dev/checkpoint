@@ -1,17 +1,23 @@
-"""Google Drive API operations — file reading, commenting, and image uploading.
+"""Google Drive API v3 operations via streaming httpx (zero discovery overhead).
 
-Merges reader.py + commenter.py into a single module and consolidates the
-duplicate _build_drive_service() helpers.
+Handles file metadata lookup, fast streaming PDF download straight to a
+temporary file on disk, comment fetching, PDF annotation page-hint extraction,
+and posting review comments back to Google Docs/Slides.
 """
 
+from __future__ import annotations
+
 import json
-import re
-from io import BytesIO
-
 import os
+import re
+import tempfile
+from typing import Any
 
+import httpx
+from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
+
+_DRIVE_API = "https://www.googleapis.com/drive/v3"
 
 # ── MIME type maps ─────────────────────────────────────────────────────────────
 
@@ -33,7 +39,7 @@ UNSUPPORTED_TYPES = {
 }
 
 
-# ── Internal helpers ───────────────────────────────────────────────────────────
+# ── Auth & HTTP helpers ────────────────────────────────────────────────────────
 
 def _build_credentials(token: dict) -> Credentials:
     return Credentials(
@@ -45,69 +51,66 @@ def _build_credentials(token: dict) -> Credentials:
     )
 
 
-def _build_drive_service(creds: Credentials):
-    return build("drive", "v3", credentials=creds, cache_discovery=False)
+def _get_access_token(token: dict, force_refresh: bool = False) -> str:
+    access = token.get("access_token") or ""
+    if force_refresh or not access:
+        creds = _build_credentials(token)
+        if not creds.refresh_token:
+            raise ValueError("Google session expired. Please sign out and sign in again.")
+        creds.refresh(GoogleAuthRequest())
+        if not creds.token:
+            raise ValueError("Could not refresh Google access token. Please sign in again.")
+        token["access_token"] = creds.token
+        access = creds.token
+    return access
 
 
-def _get_pdf_bytes_by_id(file_id: str, file_type: str, drive_service) -> bytes:
-    """Export or download a file from Drive as raw PDF bytes."""
-    if file_type in ("google_doc", "google_slides"):
-        return (
-            drive_service.files()
-            .export(fileId=file_id, mimeType="application/pdf")
-            .execute()
-        )
-    else:  # file_type == "pdf"
-        return (
-            drive_service.files()
-            .get_media(fileId=file_id)
-            .execute()
-        )
+def _auth_headers(token: dict, force_refresh: bool = False) -> dict[str, str]:
+    return {"Authorization": f"Bearer {_get_access_token(token, force_refresh=force_refresh)}"}
 
 
-def _format_comment(finding: dict, checkpoint_map: dict) -> str:
-    """Format a finding as a Drive comment string."""
-    cp = checkpoint_map.get(finding["checkpoint_id"], {})
-    cp_name = cp.get("name", finding["checkpoint_id"])
-    lines = [
-        f"[{finding['checkpoint_id']}] {cp_name}",
-        "",
-        f"Location: {finding['location']}",
-        f"Quoted text: \"{finding['quote']}\"",
-        "",
-        f"Issue: {finding['issue']}",
-        f"Suggestion: {finding['suggestion']}",
-    ]
-    return "\n".join(lines)
-
-
-def _add_comment_to_doc(drive_service, file_id: str, content: str) -> bool:
-    """Add an unanchored comment to a Google Doc. Returns True on success."""
+def _raise_drive_http_error(resp: httpx.Response, context: str) -> None:
+    if resp.status_code == 401:
+        raise ValueError("Google session expired. Please sign out and sign in again.")
+    if resp.status_code == 403:
+        raise ValueError(f"Permission denied accessing {context}. Make sure your Google account has access to this file.")
+    if resp.status_code == 404:
+        raise ValueError(f"File not found ({context}). Check that the Drive link is valid and shared with you.")
+    detail = ""
     try:
-        drive_service.comments().create(
-            fileId=file_id,
-            body={"content": content},
-            fields="id",
-        ).execute()
-        return True
+        err = resp.json().get("error", {})
+        detail = err.get("message") or ""
     except Exception:
-        return False
+        detail = resp.text[:200]
+    raise RuntimeError(f"Google Drive error ({resp.status_code}) for {context}: {detail or resp.reason_phrase}")
 
 
-def _add_comment_to_slides(drive_service, file_id: str, content: str) -> bool:
-    """Add a file-level comment to a Google Slides presentation. Returns True on success."""
-    try:
-        drive_service.comments().create(
-            fileId=file_id,
-            body={"content": content},
-            fields="id",
-        ).execute()
-        return True
-    except Exception:
-        return False
+def _drive_json_request(
+    token: dict,
+    method: str,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    context: str = "Drive file",
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        resp = client.request(method, url, headers=_auth_headers(token), params=params, json=json_body)
+        if resp.status_code == 401 and token.get("refresh_token"):
+            resp = client.request(
+                method,
+                url,
+                headers=_auth_headers(token, force_refresh=True),
+                params=params,
+                json=json_body,
+            )
+    if resp.status_code >= 400:
+        _raise_drive_http_error(resp, context)
+    return resp.json()
 
 
-# ── Public API ─────────────────────────────────────────────────────────────────
+# ── URL / MIME helpers ─────────────────────────────────────────────────────────
 
 def extract_file_id(url: str) -> str:
     """Extract Google Drive file ID from a share link."""
@@ -126,9 +129,6 @@ def extract_file_id(url: str) -> str:
 
 
 def _resolve_file_type(mime_type: str) -> str:
-    """Validate a Drive mimeType against supported types, raising ValueError
-    with a user-facing message if it's unsupported. Shared by every function
-    below that reads a file's metadata, so the rules stay in one place."""
     if mime_type in UNSUPPORTED_TYPES:
         raise ValueError(UNSUPPORTED_TYPES[mime_type])
     if mime_type not in SUPPORTED_TYPES:
@@ -139,29 +139,17 @@ def _resolve_file_type(mime_type: str) -> str:
     return SUPPORTED_TYPES[mime_type]
 
 
+# ── Public API ─────────────────────────────────────────────────────────────────
+
 def get_file_metadata(token: dict, drive_url: str) -> dict:
-    """
-    Look up a Drive file's title/type/size WITHOUT downloading its content.
-
-    Use this instead of get_file_as_pdf whenever only these details are
-    needed — downloading the full file just to read its name and throwing
-    the content away wastes bandwidth, and for large files can be the
-    difference between fitting in memory or not.
-
-    Returns:
-        {"file_id", "title", "file_type", "size_bytes"}
-        size_bytes is None when Drive doesn't report a comparable size for
-        this file — true for Google Docs/Slides, where the reported size is
-        Google's internal format, not the PDF that export would generate.
-    """
+    """Look up a Drive file's title, type, and size WITHOUT downloading its content."""
     file_id = extract_file_id(drive_url)
-    creds = _build_credentials(token)
-    drive_service = _build_drive_service(creds)
-
-    metadata = (
-        drive_service.files()
-        .get(fileId=file_id, fields="id,name,mimeType,size", supportsAllDrives=True)
-        .execute()
+    metadata = _drive_json_request(
+        token,
+        "GET",
+        f"{_DRIVE_API}/files/{file_id}",
+        params={"fields": "id,name,mimeType,size", "supportsAllDrives": "true"},
+        context=f"file {file_id}",
     )
     mime_type = metadata.get("mimeType", "")
     title = metadata.get("name", "Untitled")
@@ -178,140 +166,108 @@ def get_file_metadata(token: dict, drive_url: str) -> dict:
     }
 
 
-def get_file_as_pdf(token: dict, drive_url: str) -> dict:
-    """
-    Export a Google Drive file as PDF bytes.
-
-    Supports Google Docs, Google Slides, and PDF files.
+def download_file_to_path(token: dict, drive_url: str) -> dict:
+    """Stream a Drive PDF (or exported Google Doc/Slides PDF) directly to a
+    temporary .pdf file on disk using httpx — fast and near-zero RAM overhead.
 
     Returns:
-        {"file_id", "title", "file_type", "pdf_bytes"}
-        file_type is "google_doc" | "google_slides" | "pdf"
+        {"file_id", "title", "file_type", "path"}
+    Caller is responsible for deleting `path` once uploaded to the AI provider.
     """
-    file_id = extract_file_id(drive_url)
-    creds = _build_credentials(token)
-    drive_service = _build_drive_service(creds)
+    meta = get_file_metadata(token, drive_url)
+    file_id = meta["file_id"]
+    file_type = meta["file_type"]
+    title = meta["title"]
 
-    metadata = (
-        drive_service.files()
-        .get(fileId=file_id, fields="id,name,mimeType", supportsAllDrives=True)
-        .execute()
-    )
-    mime_type = metadata.get("mimeType", "")
-    title = metadata.get("name", "Untitled")
-    file_type = _resolve_file_type(mime_type)
+    if file_type in ("google_doc", "google_slides"):
+        url = f"{_DRIVE_API}/files/{file_id}/export"
+        params = {"mimeType": "application/pdf"}
+    else:
+        url = f"{_DRIVE_API}/files/{file_id}"
+        params = {"alt": "media", "supportsAllDrives": "true"}
 
-    pdf_bytes = _get_pdf_bytes_by_id(file_id, file_type, drive_service)
+    tmp_path: str | None = None
+    timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
 
-    if not pdf_bytes or len(pdf_bytes) == 0:
-        raise ValueError(
-            f"No content was retrieved from '{title}'. "
-            "The file may be empty or you may not have access to it."
-        )
+    def _stream_once(force_refresh: bool) -> tuple[int, int, str]:
+        nonlocal tmp_path
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        fd, tmp_path = tempfile.mkstemp(suffix=".pdf", prefix="cp_drive_")
+        total_written = 0
+        with os.fdopen(fd, "wb") as out_file:
+            with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+                with client.stream(
+                    "GET",
+                    url,
+                    headers=_auth_headers(token, force_refresh=force_refresh),
+                    params=params,
+                ) as resp:
+                    if resp.status_code >= 400:
+                        body = resp.read().decode("utf-8", errors="ignore")[:250]
+                        return resp.status_code, 0, body
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if chunk:
+                            out_file.write(chunk)
+                            total_written += len(chunk)
+                    return resp.status_code, total_written, ""
 
-    return {
-        "file_id": file_id,
-        "title": title,
-        "file_type": file_type,
-        "pdf_bytes": pdf_bytes,
-    }
-
-
-def get_pdf_bytes_by_id(token: dict, file_id: str) -> dict:
-    """
-    Get PDF bytes for a file using its Drive ID (no URL parsing needed).
-
-    Returns:
-        {"file_type", "pdf_bytes"}
-    """
-    creds = _build_credentials(token)
-    drive_service = _build_drive_service(creds)
-
-    metadata = (
-        drive_service.files()
-        .get(fileId=file_id, fields="mimeType", supportsAllDrives=True)
-        .execute()
-    )
-    mime_type = metadata.get("mimeType", "")
-
-    if mime_type not in SUPPORTED_TYPES:
-        raise ValueError(f"This file type ({mime_type}) is not supported.")
-
-    file_type = SUPPORTED_TYPES[mime_type]
-    pdf_bytes = _get_pdf_bytes_by_id(file_id, file_type, drive_service)
-
-    if not pdf_bytes or len(pdf_bytes) == 0:
-        raise ValueError("No content was retrieved. The file may be empty or inaccessible.")
-
-    return {
-        "file_type": file_type,
-        "pdf_bytes": pdf_bytes,
-    }
-
-
-def create_drive_subfolder(token: dict, parent_folder_id: str, folder_name: str) -> str:
-    """Create a subfolder inside parent_folder_id. Returns the new folder's Drive file ID."""
-    creds = _build_credentials(token)
-    drive_service = _build_drive_service(creds)
-    metadata = {
-        "name": folder_name,
-        "mimeType": "application/vnd.google-apps.folder",
-        "parents": [parent_folder_id],
-    }
-    folder = drive_service.files().create(body=metadata, fields="id").execute()
-    return folder["id"]
-
-
-def upload_jpeg_to_drive(token: dict, folder_id: str, filename: str, image_bytes: bytes) -> str:
-    """Upload a JPEG image to a Drive folder. Returns the uploaded file's Drive file ID.
-
-    Attempts to set 'anyone can view' permission but silently continues if the
-    domain policy blocks it — the authenticated proxy serves files to LEAD School
-    users via OAuth token regardless of public sharing status.
-    """
-    from googleapiclient.http import MediaIoBaseUpload
-
-    creds = _build_credentials(token)
-    drive_service = _build_drive_service(creds)
-    metadata = {"name": filename, "parents": [folder_id]}
-    media = MediaIoBaseUpload(BytesIO(image_bytes), mimetype="image/jpeg")
-    file = drive_service.files().create(
-        body=metadata, media_body=media, fields="id"
-    ).execute()
-    file_id = file["id"]
-    # Attempt to make the file publicly readable. This may fail if the domain
-    # policy blocks external sharing — that's fine, the authenticated proxy works.
     try:
-        drive_service.permissions().create(
-            fileId=file_id,
-            body={"type": "anyone", "role": "reader"},
-        ).execute()
-    except Exception as e:
-        print(f"[drive] Could not set public permission on {file_id}: {e}")
-    return file_id  # always returned regardless of permissions outcome
+        status, total_written, err_body = _stream_once(force_refresh=False)
+        if status == 401 and token.get("refresh_token"):
+            status, total_written, err_body = _stream_once(force_refresh=True)
+
+        if status >= 400:
+            if status == 401:
+                raise ValueError("Google session expired. Please sign out and sign in again.")
+            if status == 403:
+                raise ValueError(f"Permission denied downloading '{title}'.")
+            if status == 404:
+                raise ValueError(f"File '{title}' was not found on Google Drive.")
+            raise RuntimeError(f"Google Drive download failed ({status}) for '{title}': {err_body}")
+
+        if total_written == 0:
+            raise ValueError(
+                f"No content was retrieved from '{title}'. "
+                "The file may be empty or you may not have access to it."
+            )
+
+        return {
+            "file_id": file_id,
+            "title": title,
+            "file_type": file_type,
+            "path": tmp_path,
+        }
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def fetch_drive_comments_with_pages(token: dict, file_id: str) -> list[dict]:
-    """Fetch all unresolved comments from a Drive PDF and map each to its page number.
-
-    Drive API comment anchor format for PDFs:
-      anchor = '{"a": [{"kind": "drive#commentRegion", "page": N}]}'
-
-    Returns:
-        list of {"id", "content", "author", "page_num"}
-        page_num is None for comments with no page anchor.
-    """
-    creds = _build_credentials(token)
-    drive_service = _build_drive_service(creds)
-    results = []
-    page_token = None
+    """Fetch all unresolved comments from a Drive PDF and map each to its page number."""
+    results: list[dict] = []
+    page_token: str | None = None
     while True:
-        resp = drive_service.comments().list(
-            fileId=file_id,
-            fields="comments(id,content,author(displayName),anchor,resolved),nextPageToken",
-            pageSize=100,
-            pageToken=page_token,
-        ).execute()
+        params: dict[str, Any] = {
+            "fields": "comments(id,content,author(displayName),anchor,resolved),nextPageToken",
+            "pageSize": "100",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        resp = _drive_json_request(
+            token,
+            "GET",
+            f"{_DRIVE_API}/files/{file_id}/comments",
+            params=params,
+            context=f"comments for {file_id}",
+        )
         for c in resp.get("comments", []):
             if c.get("resolved"):
                 continue
@@ -320,7 +276,7 @@ def fetch_drive_comments_with_pages(token: dict, file_id: str) -> list[dict]:
                 anchor = json.loads(c.get("anchor") or "{}")
                 regions = anchor.get("a", [])
                 if regions and "page" in regions[0]:
-                    page_num = regions[0]["page"]  # 1-based
+                    page_num = regions[0]["page"]
             except Exception:
                 pass
             results.append({
@@ -335,21 +291,15 @@ def fetch_drive_comments_with_pages(token: dict, file_id: str) -> list[dict]:
     return results
 
 
-def extract_pdf_annotations(pdf_bytes: bytes) -> list[dict]:
-    """Extract text annotations from a PDF using PyMuPDF.
-
-    Returns list of {"content": str, "page_num": int} in page order (1-based).
-    Only annotations with non-empty content are included. Used as a fallback to
-    assign page numbers to Drive comments that lack an anchor (e.g. comments
-    added in Adobe Acrobat and uploaded to Drive as a PDF).
-    """
+def extract_pdf_annotations_from_path(pdf_path: str) -> list[dict]:
+    """Extract text annotations from a PDF file on disk using PyMuPDF (zero RAM copy)."""
     import fitz
 
-    results = []
-    doc = fitz.open(stream=BytesIO(pdf_bytes), filetype="pdf")
+    results: list[dict] = []
+    doc = fitz.open(pdf_path)
     try:
         for page_idx in range(len(doc)):
-            for annot in doc[page_idx].annots():
+            for annot in doc[page_idx].annots() or []:
                 content = (annot.info.get("content") or "").strip()
                 if content:
                     results.append({"content": content, "page_num": page_idx + 1})
@@ -358,38 +308,40 @@ def extract_pdf_annotations(pdf_bytes: bytes) -> list[dict]:
     return results
 
 
-def post_selected_comments(token: dict, file_data: dict, findings: list[dict], checkpoint_map: dict) -> int:
-    """Post selected findings as Drive comments on the file.
+def _format_comment(finding: dict, checkpoint_map: dict) -> str:
+    cp = checkpoint_map.get(finding["checkpoint_id"], {})
+    cp_name = cp.get("name") or cp.get("category") or finding["checkpoint_id"]
+    lines = [
+        f"[{finding['checkpoint_id']}] {cp_name}",
+        "",
+        f"Location: {finding['location']}",
+        f'Quoted text: "{finding["quote"]}"',
+        "",
+        f"Issue: {finding['issue']}",
+        f"Suggestion: {finding['suggestion']}",
+    ]
+    return "\n".join(lines)
 
-    For PDFs, no comments are posted (Drive API does not support anchored comments on PDFs).
-    Returns the number of comments successfully posted.
-    """
+
+def post_selected_comments(token: dict, file_data: dict, findings: list[dict], checkpoint_map: dict) -> int:
+    """Post selected findings as Drive comments on a Google Doc or Slides file."""
     if file_data["file_type"] == "pdf":
         return 0
 
-    creds = _build_credentials(token)
-    drive_service = _build_drive_service(creds)
     file_id = file_data["file_id"]
-    file_type = file_data["file_type"]
     posted = 0
-
     for finding in findings:
         comment_text = _format_comment(finding, checkpoint_map)
-        if file_type == "google_doc":
-            success = _add_comment_to_doc(drive_service, file_id, comment_text)
-        elif file_type == "google_slides":
-            success = _add_comment_to_slides(drive_service, file_id, comment_text)
-        else:
-            success = False
-        if success:
+        try:
+            _drive_json_request(
+                token,
+                "POST",
+                f"{_DRIVE_API}/files/{file_id}/comments",
+                params={"fields": "id"},
+                json_body={"content": comment_text},
+                context=f"posting comment to {file_id}",
+            )
             posted += 1
-
+        except Exception as exc:
+            print(f"[drive] Failed to post comment on {file_id}: {exc}")
     return posted
-
-
-def download_drive_image(token: dict, file_id: str) -> bytes:
-    """Download a Drive file (JPEG page image) as raw bytes using the user's token."""
-    creds = _build_credentials(token)
-    drive_service = _build_drive_service(creds)
-    request = drive_service.files().get_media(fileId=file_id)
-    return request.execute()

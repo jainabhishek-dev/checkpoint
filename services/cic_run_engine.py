@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from functools import partial
-from io import BytesIO
+import os
 import re
 import uuid
 
@@ -20,12 +20,12 @@ import fitz
 
 import db
 import state
-from services.ai_client import UploadedPDF, delete_uploaded_pdf, upload_pdf
+from services.ai_client import UploadedPDF, delete_uploaded_pdf, upload_pdf_from_path
 from services.cic_ai import run_full_cic_check
 from services.drive_service import (
-    extract_pdf_annotations,
+    download_file_to_path,
+    extract_pdf_annotations_from_path,
     fetch_drive_comments_with_pages,
-    get_file_as_pdf,
     get_file_metadata,
 )
 from services.model_catalog import normalize_settings
@@ -158,69 +158,75 @@ async def process_cic_run(job_id: str, token: dict, comments: list[dict]) -> Non
         settings = normalize_settings(run.get("model_settings") or {"model_id": run.get("model_id")})
         await loop.run_in_executor(None, partial(db.delete_cic_comments, job_id))
 
-        # Step 1: Download both full PDFs once
-        _set_stage(job_id, "Downloading original and revised PDFs…")
-        await loop.run_in_executor(None, partial(db.update_cic_run, job_id, {
-            "current_stage": "Downloading original and revised PDFs…",
-            "updated_at": _now_iso(),
-        }))
-        f1_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, run["commented_drive_url"]))
-        f2_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, run["revised_drive_url"]))
-        f1_bytes = f1_data["pdf_bytes"]
-        f2_bytes = f2_data["pdf_bytes"]
-
-        # Enrich unanchored Adobe annotations with original page hints (fast metadata only)
+        # Step 1 & 2: Stream-download both PDFs via httpx, extract page hints, stream-upload, delete local temp files
+        f1_path: str | None = None
+        f2_path: str | None = None
         try:
-            fitz_annots = await loop.run_in_executor(None, partial(extract_pdf_annotations, f1_bytes))
-            if fitz_annots:
-                def _norm(s: str) -> str:
-                    return re.sub(r"\s+", " ", (s or "").strip())
+            _set_stage(job_id, "Downloading original and revised PDFs…")
+            await loop.run_in_executor(None, partial(db.update_cic_run, job_id, {
+                "current_stage": "Downloading original and revised PDFs…",
+                "updated_at": _now_iso(),
+            }))
+            f1_dl = await loop.run_in_executor(None, partial(download_file_to_path, token, run["commented_drive_url"]))
+            f1_path = f1_dl["path"]
+            f2_dl = await loop.run_in_executor(None, partial(download_file_to_path, token, run["revised_drive_url"]))
+            f2_path = f2_dl["path"]
 
-                unmatched = list(fitz_annots)
-                for c in comments:
-                    if c.get("page_num") is not None:
-                        continue
-                    key = _norm(c.get("content", ""))
-                    if not key:
-                        continue
-                    for idx, annot in enumerate(unmatched):
-                        if _norm(annot["content"]) == key:
-                            c["page_num"] = annot["page_num"]
-                            unmatched.pop(idx)
-                            break
-        except Exception as exc:
-            print(f"[cic] Annotation page-hint extraction failed for {job_id}: {exc}")
+            try:
+                fitz_annots = await loop.run_in_executor(None, partial(extract_pdf_annotations_from_path, f1_path))
+                if fitz_annots:
+                    def _norm(s: str) -> str:
+                        return re.sub(r"\s+", " ", (s or "").strip())
 
-        # Page count only (no JPEG rendering)
-        d1 = fitz.open(stream=BytesIO(f1_bytes), filetype="pdf")
-        d2 = fitz.open(stream=BytesIO(f2_bytes), filetype="pdf")
-        total_pages = max(len(d1), len(d2))
-        d1.close()
-        d2.close()
+                    unmatched = list(fitz_annots)
+                    for c in comments:
+                        if c.get("page_num") is not None:
+                            continue
+                        key = _norm(c.get("content", ""))
+                        if not key:
+                            continue
+                        for idx, annot in enumerate(unmatched):
+                            if _norm(annot["content"]) == key:
+                                c["page_num"] = annot["page_num"]
+                                unmatched.pop(idx)
+                                break
+            except Exception as exc:
+                print(f"[cic] Annotation page-hint extraction failed for {job_id}: {exc}")
 
-        state.publish(job_id, "cic_start", {
-            "total_comments": len(comments),
-            "total_pages": total_pages,
-            "commented_title": run.get("commented_file_name") or "",
-            "revised_title": run.get("revised_file_name") or "",
-            "model_id": settings["model_id"],
-            "model_settings": settings,
-        })
+            d1 = fitz.open(f1_path)
+            d2 = fitz.open(f2_path)
+            total_pages = max(len(d1), len(d2))
+            d1.close()
+            d2.close()
 
-        # Step 2: Upload both full PDFs once to AI provider
-        _set_stage(job_id, "Uploading both full PDFs to AI…")
-        await loop.run_in_executor(None, partial(db.update_cic_run, job_id, {
-            "total_pages": total_pages,
-            "current_stage": "Uploading both full PDFs to AI…",
-            "updated_at": _now_iso(),
-        }))
-        orig_handle = await loop.run_in_executor(
-            None, partial(upload_pdf, f1_bytes, settings, f"original_{run.get('commented_file_name') or 'doc'}.pdf")
-        )
-        rev_handle = await loop.run_in_executor(
-            None, partial(upload_pdf, f2_bytes, settings, f"revised_{run.get('revised_file_name') or 'doc'}.pdf")
-        )
-        del f1_bytes, f2_bytes
+            state.publish(job_id, "cic_start", {
+                "total_comments": len(comments),
+                "total_pages": total_pages,
+                "commented_title": run.get("commented_file_name") or "",
+                "revised_title": run.get("revised_file_name") or "",
+                "model_id": settings["model_id"],
+                "model_settings": settings,
+            })
+
+            _set_stage(job_id, "Uploading both full PDFs to AI…")
+            await loop.run_in_executor(None, partial(db.update_cic_run, job_id, {
+                "total_pages": total_pages,
+                "current_stage": "Uploading both full PDFs to AI…",
+                "updated_at": _now_iso(),
+            }))
+            orig_handle = await loop.run_in_executor(
+                None, partial(upload_pdf_from_path, f1_path, settings, f"original_{run.get('commented_file_name') or 'doc'}.pdf")
+            )
+            rev_handle = await loop.run_in_executor(
+                None, partial(upload_pdf_from_path, f2_path, settings, f"revised_{run.get('revised_file_name') or 'doc'}.pdf")
+            )
+        finally:
+            for p in (f1_path, f2_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
 
         # Step 3: Evaluate comments across both complete PDFs (batched if > 40 comments)
         comment_by_id = {c["id"]: c for c in comments}

@@ -12,12 +12,13 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from functools import partial
+import os
 import re
 import uuid
 
 import db
 import state
-from services.ai_client import UploadedPDF, delete_uploaded_pdf, upload_pdf
+from services.ai_client import UploadedPDF, delete_uploaded_pdf, upload_pdf_from_path
 from services.ak_ai import (
     AK_REVIEW_DEFAULT_PROMPT,
     extract_exercise_questions,
@@ -25,7 +26,7 @@ from services.ak_ai import (
     review_ak_exercise,
     verify_exercise_questions,
 )
-from services.drive_service import get_file_as_pdf, get_file_metadata
+from services.drive_service import download_file_to_path, get_file_metadata
 from services.model_catalog import normalize_settings
 from services.review_run_engine import MAX_FILE_SIZE_BYTES, get_user_ai_settings
 
@@ -163,28 +164,38 @@ async def process_ak_run(job_id: str, token: dict) -> None:
         settings = normalize_settings(run.get("model_settings") or {"model_id": run.get("model_id")})
         await loop.run_in_executor(None, partial(db.delete_ak_question_results, job_id))
 
-        # Step 1: Download both PDFs once
-        _set_stage(job_id, "Downloading Chapter and Answer Key PDFs…")
-        await loop.run_in_executor(None, partial(db.update_ak_run, job_id, {
-            "current_stage": "Downloading Chapter and Answer Key PDFs…",
-            "updated_at": _now_iso(),
-        }))
-        ch_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, run["chapter_drive_url"]))
-        ak_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, run["ak_drive_url"]))
+        # Step 1 & 2: Stream-download both PDFs via httpx, stream-upload to AI, delete local temp files immediately
+        ch_path: str | None = None
+        ak_path: str | None = None
+        try:
+            _set_stage(job_id, "Downloading Chapter and Answer Key PDFs…")
+            await loop.run_in_executor(None, partial(db.update_ak_run, job_id, {
+                "current_stage": "Downloading Chapter and Answer Key PDFs…",
+                "updated_at": _now_iso(),
+            }))
+            ch_dl = await loop.run_in_executor(None, partial(download_file_to_path, token, run["chapter_drive_url"]))
+            ch_path = ch_dl["path"]
+            ak_dl = await loop.run_in_executor(None, partial(download_file_to_path, token, run["ak_drive_url"]))
+            ak_path = ak_dl["path"]
 
-        # Step 2: Upload both PDFs once to AI provider
-        _set_stage(job_id, "Uploading PDFs to AI…")
-        await loop.run_in_executor(None, partial(db.update_ak_run, job_id, {
-            "current_stage": "Uploading PDFs to AI…",
-            "updated_at": _now_iso(),
-        }))
-        chapter_handle = await loop.run_in_executor(
-            None, partial(upload_pdf, ch_data["pdf_bytes"], settings, f"chapter_{run.get('chapter_file_name') or 'doc'}.pdf")
-        )
-        ak_handle = await loop.run_in_executor(
-            None, partial(upload_pdf, ak_data["pdf_bytes"], settings, f"ak_{run.get('ak_file_name') or 'doc'}.pdf")
-        )
-        del ch_data, ak_data
+            _set_stage(job_id, "Uploading PDFs to AI…")
+            await loop.run_in_executor(None, partial(db.update_ak_run, job_id, {
+                "current_stage": "Uploading PDFs to AI…",
+                "updated_at": _now_iso(),
+            }))
+            chapter_handle = await loop.run_in_executor(
+                None, partial(upload_pdf_from_path, ch_path, settings, f"chapter_{run.get('chapter_file_name') or 'doc'}.pdf")
+            )
+            ak_handle = await loop.run_in_executor(
+                None, partial(upload_pdf_from_path, ak_path, settings, f"ak_{run.get('ak_file_name') or 'doc'}.pdf")
+            )
+        finally:
+            for p in (ch_path, ak_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
 
         # Step 3: Phase 1 — List exercises
         _set_stage(job_id, "Scanning chapter for exercises…")

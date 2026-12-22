@@ -117,7 +117,6 @@ def run_full_pdf_check(
     custom_prompt: str | None = None,
     persona: str | None = None,
     category_name: str | None = None,
-    cached_content: str | None = None,
 ) -> list[dict]:
     """Run a complete Full-PDF review pass for one checkpoint category."""
     if not checkpoints and not custom_prompt:
@@ -132,7 +131,6 @@ def run_full_pdf_check(
         schema_model=ReviewFindingsResponse,
         settings=settings,
         pdf_handles=[pdf_handle],
-        cached_content=cached_content,
     )
     return [item.model_dump() for item in result.findings]
 
@@ -142,7 +140,6 @@ def run_full_pdf_double_check(
     findings: list[dict],
     settings: dict[str, Any],
     persona: str | None = None,
-    cached_content: str | None = None,
 ) -> list[dict]:
     """Optional Pass 2 verification against the same complete uploaded PDF."""
     if not findings:
@@ -153,6 +150,5 @@ def run_full_pdf_double_check(
         schema_model=ReviewVerdictsResponse,
         settings=settings,
         pdf_handles=[pdf_handle],
-        cached_content=cached_content,
     )
     return [item.model_dump() for item in result.reviews]

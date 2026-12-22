@@ -1,11 +1,13 @@
 """Category-by-Category Complete Full-PDF background engine for Document Review.
 
-Runs execute as independent asyncio tasks on the backend — closing the browser
-window never stops a run. The COMPLETE untouched PDF is downloaded once and
-uploaded ONCE to Gemini or OpenAI (with best-effort Gemini Context Caching).
-Only checkpoint categories that have selected checkpoints run — strictly one
-category at a time — checking both page-level and document-level checkpoints
-in that category together against the full PDF.
+- Downloads the complete PDF via fast streaming httpx straight to a temp file,
+  stream-uploads it once to Gemini or OpenAI, and immediately deletes the local
+  temp file from Railway (zero Railway RAM/disk retained).
+- Saves the remote file identifier (`_uploaded_file`) in Supabase so if a run
+  fails or is cancelled, clicking Retry verifies whether the remote file is
+  still active and reuses it in <1 second (skipping Drive download + AI upload).
+- Deletes the remote AI file automatically as soon as the run completes.
+- Runs strictly one selected checkpoint category at a time on the complete PDF.
 """
 
 from __future__ import annotations
@@ -13,8 +15,8 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from functools import partial
-from io import BytesIO
 import json
+import os
 import uuid
 
 import fitz
@@ -23,13 +25,13 @@ import db
 import state
 from services.ai_client import (
     UploadedPDF,
-    create_pdf_cache,
-    delete_pdf_cache,
+    delete_remote_pdf_by_ref,
     delete_uploaded_pdf,
-    upload_pdf,
+    reuse_uploaded_pdf,
+    upload_pdf_from_path,
 )
-from services.drive_service import get_file_as_pdf, get_file_metadata
-from services.model_catalog import normalize_settings
+from services.drive_service import download_file_to_path, get_file_metadata
+from services.model_catalog import get_model_spec, normalize_settings
 from services.review_ai import (
     build_full_review_prompt,
     run_full_pdf_check,
@@ -55,6 +57,25 @@ def get_user_ai_settings(email: str) -> dict:
 def _set_stage(job_id: str, stage: str) -> None:
     state.set_task_stage(job_id, stage)
     state.publish(job_id, "stage", {"stage": stage})
+
+
+def _safe_unlink(path: str | None) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _pack_stored_settings(
+    settings: dict,
+    completed_categories: list[str],
+    uploaded_file: dict | None,
+) -> dict:
+    packed = {**settings, "_completed_categories": completed_categories}
+    if uploaded_file:
+        packed["_uploaded_file"] = uploaded_file
+    return packed
 
 
 def group_selected_by_category(selected_checkpoints: list[dict]) -> list[tuple[str, list[dict]]]:
@@ -85,7 +106,6 @@ def _deserialize_category_prompts(raw: str | None, categories: list[str]) -> dic
                 return {str(k): str(v) for k, v in parsed["__category_prompts__"].items()}
         except json.JSONDecodeError:
             pass
-    # Legacy or single-category plain text prompt
     if len(categories) == 1:
         return {categories[0]: stripped}
     return {}
@@ -129,7 +149,6 @@ async def create_run(
 
     job_id = uuid.uuid4().hex
     now = _now_iso()
-    stored_settings = {**settings, "_completed_categories": []}
     run_row = {
         "id": job_id,
         "workflow_id": workflow.get("id", ""),
@@ -151,7 +170,7 @@ async def create_run(
         "doc_check_done": False,
         "error_message": None,
         "model_id": settings["model_id"],
-        "model_settings": stored_settings,
+        "model_settings": _pack_stored_settings(settings, [], None),
         "current_stage": "Queued",
         "updated_at": now,
     }
@@ -169,7 +188,8 @@ async def create_run(
 
 async def resume_run(job_id: str, token: dict, user_email: str | None = None) -> dict:
     """Resume a failed/cancelled/stalled review run from the first unfinished category,
-    picking up the user's latest saved AI Settings while keeping completed categories intact."""
+    picking up the user's latest saved AI Settings while preserving both
+    `_completed_categories` and `_uploaded_file` for instant Retry."""
     loop = asyncio.get_running_loop()
     run = await loop.run_in_executor(None, partial(db.fetch_run, job_id))
     if not run:
@@ -180,6 +200,7 @@ async def resume_run(job_id: str, token: dict, user_email: str | None = None) ->
     if job_id not in state._ACTIVE_JOBS:
         prev_settings = run.get("model_settings") or {}
         completed_cats = list(prev_settings.get("_completed_categories") or [])
+        uploaded_file = prev_settings.get("_uploaded_file")
 
         effective_email = user_email or run.get("checked_by") or ""
         fresh_settings = (
@@ -187,7 +208,7 @@ async def resume_run(job_id: str, token: dict, user_email: str | None = None) ->
             if effective_email
             else normalize_settings(prev_settings)
         )
-        updated_settings = {**fresh_settings, "_completed_categories": completed_cats}
+        updated_settings = _pack_stored_settings(fresh_settings, completed_cats, uploaded_file)
 
         await loop.run_in_executor(None, partial(db.update_run, job_id, {
             "status": "processing",
@@ -258,7 +279,7 @@ async def process_run(job_id: str, token: dict) -> None:
     """Process a complete Full-PDF review run strictly one selected category at a time."""
     loop = asyncio.get_running_loop()
     pdf_handle: UploadedPDF | None = None
-    cache_name: str | None = None
+    succeeded = False
     try:
         run = await loop.run_in_executor(None, partial(db.fetch_run, job_id))
         if not run:
@@ -266,7 +287,9 @@ async def process_run(job_id: str, token: dict) -> None:
 
         raw_model_settings = run.get("model_settings") or {}
         completed_categories: list[str] = list(raw_model_settings.get("_completed_categories") or [])
+        saved_file: dict | None = raw_model_settings.get("_uploaded_file")
         settings = normalize_settings(raw_model_settings or {"model_id": run.get("model_id")})
+        active_provider = get_model_spec(settings["model_id"])["provider"]
 
         checkpoint_ids = run.get("checkpoint_ids") or []
         selected_checkpoints = [
@@ -279,57 +302,90 @@ async def process_run(job_id: str, token: dict) -> None:
         wf_obj = next((w for w in state.WORKFLOWS if w["id"] == run.get("workflow_id")), {})
         wf_persona = wf_obj.get("persona") or None
 
-        # Step 1: Download the COMPLETE PDF once from Google Drive
-        _set_stage(job_id, "Downloading complete PDF from Google Drive…")
-        await loop.run_in_executor(None, partial(db.update_run, job_id, {
-            "current_stage": "Downloading complete PDF from Google Drive…",
-            "updated_at": _now_iso(),
-        }))
-        file_data = await loop.run_in_executor(None, partial(get_file_as_pdf, token, run["drive_url"]))
-        pdf_bytes = file_data["pdf_bytes"]
+        total_pages = run.get("total_pages") or 0
+        uploaded_file_meta: dict | None = None
 
-        # Read total page count only (zero JPEG rendering, zero PDF slicing)
-        pdf_doc = fitz.open(stream=BytesIO(pdf_bytes), filetype="pdf")
-        total_pages = len(pdf_doc)
-        pdf_doc.close()
+        # Step 1: Instant Retry — check if previously uploaded remote file is still active
+        if isinstance(saved_file, dict) and saved_file.get("name"):
+            if saved_file.get("provider") == active_provider:
+                _set_stage(job_id, "Checking previously uploaded PDF…")
+                reused = await loop.run_in_executor(
+                    None, partial(reuse_uploaded_pdf, active_provider, saved_file["name"])
+                )
+                if reused is not None:
+                    pdf_handle = reused
+                    uploaded_file_meta = {"provider": reused.provider, "name": reused.name}
+                    _set_stage(job_id, "Reusing already-uploaded PDF…")
+                    state.publish(job_id, "start", {
+                        "total_pages": total_pages,
+                        "title": run.get("document_name", ""),
+                        "model_id": settings["model_id"],
+                        "model_settings": settings,
+                    })
+            else:
+                # User switched provider (e.g. Gemini <-> OpenAI) before Retry: clean up old remote file
+                await loop.run_in_executor(
+                    None,
+                    partial(delete_remote_pdf_by_ref, saved_file.get("provider", ""), saved_file["name"]),
+                )
 
-        await loop.run_in_executor(None, partial(db.update_run, job_id, {
-            "total_pages": total_pages,
-            "current_stage": "Uploading complete PDF to AI…",
-            "updated_at": _now_iso(),
-        }))
-        state.publish(job_id, "start", {
-            "total_pages": total_pages,
-            "title": run.get("document_name", ""),
-            "model_id": settings["model_id"],
-            "model_settings": settings,
-        })
+        # Step 2: Otherwise stream-download via httpx -> stream-upload to AI -> immediately delete local file
+        if pdf_handle is None:
+            tmp_pdf_path: str | None = None
+            try:
+                _set_stage(job_id, "Downloading complete PDF from Google Drive…")
+                await loop.run_in_executor(None, partial(db.update_run, job_id, {
+                    "current_stage": "Downloading complete PDF from Google Drive…",
+                    "updated_at": _now_iso(),
+                }))
+                downloaded = await loop.run_in_executor(
+                    None, partial(download_file_to_path, token, run["drive_url"])
+                )
+                tmp_pdf_path = downloaded["path"]
 
-        # Step 2: Upload the COMPLETE PDF ONCE to Gemini / OpenAI Files API
-        _set_stage(job_id, "Uploading complete PDF to AI…")
-        pdf_handle = await loop.run_in_executor(
-            None, partial(upload_pdf, pdf_bytes, settings, f"{run.get('document_name') or 'document'}.pdf")
-        )
-        del pdf_bytes  # Free memory immediately after upload
+                pdf_doc = fitz.open(tmp_pdf_path)
+                total_pages = len(pdf_doc)
+                pdf_doc.close()
 
-        # Step 3: Best-effort Gemini Context Cache when >1 call will hit the same PDF
-        remaining = [
-            (cat, cps) for cat, cps in grouped_categories if cat not in completed_categories
-        ]
-        needs_multiple_calls = len(remaining) > 1 or settings.get("enable_double_check", True)
-        if needs_multiple_calls and pdf_handle.provider == "gemini":
-            cache_name = await loop.run_in_executor(
-                None, partial(create_pdf_cache, pdf_handle, settings)
-            )
+                _set_stage(job_id, "Uploading complete PDF to AI…")
+                await loop.run_in_executor(None, partial(db.update_run, job_id, {
+                    "total_pages": total_pages,
+                    "current_stage": "Uploading complete PDF to AI…",
+                    "updated_at": _now_iso(),
+                }))
+                state.publish(job_id, "start", {
+                    "total_pages": total_pages,
+                    "title": run.get("document_name", ""),
+                    "model_id": settings["model_id"],
+                    "model_settings": settings,
+                })
 
-        # Step 4: Run strictly ONE selected category at a time on the COMPLETE PDF
+                pdf_handle = await loop.run_in_executor(
+                    None,
+                    partial(
+                        upload_pdf_from_path,
+                        tmp_pdf_path,
+                        settings,
+                        f"{run.get('document_name') or 'document'}.pdf",
+                    ),
+                )
+            finally:
+                # Immediately delete local temp file from Railway (zero RAM/disk kept)
+                _safe_unlink(tmp_pdf_path)
+
+            uploaded_file_meta = {"provider": pdf_handle.provider, "name": pdf_handle.name}
+            await loop.run_in_executor(None, partial(db.update_run, job_id, {
+                "model_settings": _pack_stored_settings(settings, completed_categories, uploaded_file_meta),
+                "updated_at": _now_iso(),
+            }))
+
+        # Step 3: Run strictly ONE selected category at a time on the COMPLETE PDF
         total_cats = len(grouped_categories)
         for idx, (cat_name, cat_checkpoints) in enumerate(grouped_categories, 1):
             if cat_name in completed_categories:
                 continue
 
             cat_cp_ids = [cp["id"] for cp in cat_checkpoints]
-            # Clear any partial findings from a previously failed attempt of THIS category only
             await loop.run_in_executor(
                 None, partial(db.delete_run_findings_by_checkpoints, job_id, cat_cp_ids)
             )
@@ -355,7 +411,6 @@ async def process_run(job_id: str, token: dict) -> None:
                     prompt_map.get(cat_name),
                     wf_persona,
                     cat_name,
-                    cache_name,
                 ),
             )
             raw_findings.sort(key=lambda f: (f.get("page_num") is None, f.get("page_num") or 999999))
@@ -366,7 +421,6 @@ async def process_run(job_id: str, token: dict) -> None:
                 inserted_cat = await loop.run_in_executor(None, partial(db.insert_run_findings, rows))
                 state.publish(job_id, "findings", {"findings": inserted_cat})
 
-            # Optional Pass 2 Double-Check on this category's findings using the SAME full PDF
             if inserted_cat and settings.get("enable_double_check", True):
                 dc_stage = f'Double-checking {len(inserted_cat)} "{cat_name}" findings (Pass 2)…'
                 _set_stage(job_id, dc_stage)
@@ -376,7 +430,7 @@ async def process_run(job_id: str, token: dict) -> None:
                 }))
                 reviews = await loop.run_in_executor(
                     None,
-                    partial(run_full_pdf_double_check, pdf_handle, inserted_cat, settings, wf_persona, cache_name),
+                    partial(run_full_pdf_double_check, pdf_handle, inserted_cat, settings, wf_persona),
                 )
                 review_map = {r["finding_id"]: r for r in reviews}
                 for f in inserted_cat:
@@ -390,18 +444,17 @@ async def process_run(job_id: str, token: dict) -> None:
                         )
                 state.publish(job_id, "reviews", {"reviews": reviews})
 
-            # Mark this category complete in Supabase so Retry never re-runs finished categories
             completed_categories.append(cat_name)
             all_so_far = await loop.run_in_executor(None, partial(db.fetch_run_findings, job_id))
             await loop.run_in_executor(None, partial(db.update_run, job_id, {
-                "model_settings": {**settings, "_completed_categories": completed_categories},
+                "model_settings": _pack_stored_settings(settings, completed_categories, uploaded_file_meta),
                 "total_findings": len(all_so_far),
                 "valid_findings": sum(1 for f in all_so_far if f.get("review_status") == "valid"),
                 "invalid_findings": sum(1 for f in all_so_far if f.get("review_status") == "invalid"),
                 "updated_at": _now_iso(),
             }))
 
-        # Step 5: Mark run completed
+        # Step 4: Mark completed & clear _uploaded_file (remote file deleted in finally)
         all_findings = await loop.run_in_executor(None, partial(db.fetch_run_findings, job_id))
         total_findings = len(all_findings)
         valid = sum(1 for f in all_findings if f.get("review_status") == "valid")
@@ -413,11 +466,12 @@ async def process_run(job_id: str, token: dict) -> None:
             "total_findings": total_findings,
             "valid_findings": valid,
             "invalid_findings": invalid,
-            "model_settings": {**settings, "_completed_categories": completed_categories},
+            "model_settings": _pack_stored_settings(settings, completed_categories, None),
             "current_stage": "Completed",
             "error_message": None,
             "updated_at": _now_iso(),
         }))
+        succeeded = True
         state.publish(job_id, "all_done", {
             "total_findings": total_findings,
             "valid_findings": valid,
@@ -448,9 +502,8 @@ async def process_run(job_id: str, token: dict) -> None:
             pass
         state.publish(job_id, "error", {"message": str(exc)})
     finally:
-        if cache_name is not None:
-            await loop.run_in_executor(None, partial(delete_pdf_cache, cache_name))
-        if pdf_handle is not None:
+        # Only delete remote AI file once completed; keep it alive on fail/cancel for instant Retry
+        if succeeded and pdf_handle is not None:
             await loop.run_in_executor(None, partial(delete_uploaded_pdf, pdf_handle))
         state._ACTIVE_JOBS.discard(job_id)
         state._RUN_TASKS.pop(job_id, None)
